@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build and configure the FastAPI application instance."""
     app_settings = settings or get_settings()
+    app_settings.validate_api_security()
     configure_logging(app_settings.log_level)
 
     @asynccontextmanager

@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _INSECURE_DEFAULT_JWT_SECRET = "local-dev-insecure-secret-key-change-me-32bytes!"
@@ -132,8 +132,14 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @model_validator(mode="after")
-    def _reject_insecure_defaults_in_aws(self) -> Settings:
+    def validate_api_security(self) -> None:
+        """Ensure the API never starts in AWS mode with local-dev auth defaults.
+
+        Called by ``backend.main.create_app`` rather than ``Settings.__init__`` so
+        least-privilege processes (such as the ingestion worker and reindex CLI) can
+        load settings under ``RAG_ENV=aws`` without receiving ``RAG_JWT_SECRET`` or
+        ``RAG_ADMIN_PASSWORD``.
+        """
         if self.env == "aws":
             if self.jwt_secret in _INSECURE_JWT_SECRETS:
                 raise ValueError("RAG_JWT_SECRET must be set to a unique secret when RAG_ENV=aws")
@@ -141,7 +147,6 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "RAG_ADMIN_PASSWORD must not use the local dev default when RAG_ENV=aws"
                 )
-        return self
 
     @property
     def effective_bedrock_region(self) -> str:

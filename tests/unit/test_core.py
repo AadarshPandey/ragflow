@@ -68,24 +68,46 @@ def test_settings_defaults_and_empty_str_normalization() -> None:
     assert cfg.reranker_model == "BAAI/bge-reranker-base"
 
 
-def test_settings_rejects_insecure_default_secrets_in_aws() -> None:
-    with pytest.raises(ValueError, match="RAG_JWT_SECRET"):
-        Settings(_env_file=None, env="aws", admin_password="StrongAwsPassword123!")
+def test_worker_settings_loads_in_aws_without_api_auth_secrets() -> None:
+    """Least-privilege non-API processes (worker, CLI) do not receive JWT/admin secrets."""
+    worker_cfg = Settings(
+        _env_file=None,
+        env="aws",
+        database_url="postgresql+psycopg://rag:secret@rds.internal:5432/rag",
+        qdrant_api_key="prod-qdrant-api-key",
+    )
+    assert worker_cfg.env == "aws"
 
-    with pytest.raises(ValueError, match="RAG_JWT_SECRET"):
-        Settings(
-            _env_file=None,
-            env="aws",
-            jwt_secret="change-me-in-production-use-at-least-32-random-bytes",
-            admin_password="StrongAwsPassword123!",
-        )
 
+def test_api_rejects_insecure_default_secrets_in_aws() -> None:
+    default_jwt_cfg = Settings(
+        _env_file=None,
+        env="aws",
+        admin_password="StrongAwsPassword123!",
+    )
+    with pytest.raises(ValueError, match="RAG_JWT_SECRET"):
+        default_jwt_cfg.validate_api_security()
+    with pytest.raises(ValueError, match="RAG_JWT_SECRET"):
+        create_app(default_jwt_cfg)
+
+    placeholder_jwt_cfg = Settings(
+        _env_file=None,
+        env="aws",
+        jwt_secret="change-me-in-production-use-at-least-32-random-bytes",
+        admin_password="StrongAwsPassword123!",
+    )
+    with pytest.raises(ValueError, match="RAG_JWT_SECRET"):
+        placeholder_jwt_cfg.validate_api_security()
+
+    default_admin_cfg = Settings(
+        _env_file=None,
+        env="aws",
+        jwt_secret="prod-jwt-secret-with-more-than-32-chars!!",
+    )
     with pytest.raises(ValueError, match="RAG_ADMIN_PASSWORD"):
-        Settings(
-            _env_file=None,
-            env="aws",
-            jwt_secret="prod-jwt-secret-with-more-than-32-chars!!",
-        )
+        default_admin_cfg.validate_api_security()
+    with pytest.raises(ValueError, match="RAG_ADMIN_PASSWORD"):
+        create_app(default_admin_cfg)
 
     aws_cfg = Settings(
         _env_file=None,
@@ -93,7 +115,8 @@ def test_settings_rejects_insecure_default_secrets_in_aws() -> None:
         jwt_secret="prod-jwt-secret-with-more-than-32-chars!!",
         admin_password="StrongAwsPassword123!",
     )
-    assert aws_cfg.env == "aws"
+    aws_cfg.validate_api_security()
+    assert create_app(aws_cfg) is not None
 
 
 def test_json_formatter_includes_correlation_ids() -> None:
