@@ -1,0 +1,78 @@
+name: Destroy AWS Stack (Manual Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "destroy" to permanently tear down all Terraform-managed AWS resources'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  destroy:
+    name: Destroy AWS Stack (Terraform OIDC)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: terraform-aws-state
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_environment: ${{ vars.TF_VAR_ENVIRONMENT || 'demo' }}
+      TF_VAR_aws_region: us-east-1
+      TF_VAR_budget_limit_usd: ${{ vars.TF_VAR_BUDGET_LIMIT_USD || '1.15' }}
+      TF_VAR_qdrant_shutdown_minutes: ${{ vars.TF_VAR_QDRANT_SHUTDOWN_MINUTES || '180' }}
+      TF_VAR_alert_email: ${{ vars.TF_VAR_ALERT_EMAIL || '' }}
+      TF_VAR_admin_email: ${{ vars.TF_VAR_ADMIN_EMAIL || 'admin@ragplatform.local' }}
+
+    steps:
+      - name: Verify Branch & Destroy Confirmation
+        env:
+          CONFIRM_INPUT: ${{ inputs.confirm }}
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Destroy workflow must be triggered from branch 'main' (got '${GITHUB_REF}')."
+            exit 1
+          fi
+          if [ "${CONFIRM_INPUT}" != "destroy" ]; then
+            echo "::error::Confirmation failed: you must type the exact word 'destroy' to proceed."
+            exit 1
+          fi
+          echo "Confirmation verified on branch 'main'."
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN || 'arn:aws:iam::070008302468:role/ragflow-github-terraform-deployer' }}
+          aws-region: us-east-1
+          role-session-name: github-actions-destroy
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Terraform Init (Remote S3 State + Lockfile)
+        working-directory: infrastructure/terraform
+        run: terraform init -input=false
+
+      - name: Terraform Destroy
+        working-directory: infrastructure/terraform
+        run: terraform destroy -input=false -auto-approve
+
+      - name: Publish Teardown Summary
+        run: |
+          {
+            echo "### AWS Stack Destroyed"
+            echo "- All Terraform-managed AWS resources (VPC, RDS, Qdrant EC2, ECS, ALB, ECR, S3 docs bucket, SQS, Secrets Manager, CloudWatch, Budgets) have been destroyed."
+            echo "- The remote Terraform state S3 bucket is intentionally preserved."
+            echo "- Tip: Set repo variable \`ENABLE_AWS_DEPLOY=false\` (or remove it) so future pushes to \`main\` skip automatic redeployment."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,12 @@
+# Copy to terraform.tfvars (never commit real secrets or terraform.tfvars!)
+project_name        = "rag-platform"
+environment         = "demo"
+aws_region          = "us-east-1"
+bedrock_model_id    = "google.gemma-3-4b-it"
+# Optional: override if calling Bedrock in a different region than aws_region
+# bedrock_region    = "us-east-1"
+budget_limit_usd        = 1.15 # <= INR 100 (~$1.15 USD) for max 3-hour session
+qdrant_shutdown_minutes = 180
+alert_email         = "you@example.com"
+image_tag           = "latest"
+admin_email         = "admin@ragplatform.local"

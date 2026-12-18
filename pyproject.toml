@@ -1,0 +1,105 @@
+[project]
+name = "rag-platform"
+version = "0.1.0"
+description = "Production-grade RAGFlow-inspired Intelligent Document RAG Platform on AWS"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "alembic>=1.14,<2.0",
+    "boto3>=1.36,<2.0",
+    "httpx>=0.28,<1.0",
+    "psycopg[binary]>=3.2,<4.0",
+    "pydantic>=2.10,<3.0",
+    "pydantic-settings>=2.7,<3.0",
+    "qdrant-client>=1.13,<2.0",
+    "sqlalchemy[asyncio]>=2.0.36,<3.0",
+]
+
+[dependency-groups]
+api = [
+    "fastapi>=0.115,<1.0",
+    "fastembed>=0.5,<1.0",
+    "filetype>=1.2,<2.0",
+    "pwdlib[argon2]>=0.2,<1.0",
+    "pyjwt>=2.10,<3.0",
+    "python-multipart>=0.0.20,<1.0",
+    "sentence-transformers>=3.4,<6.0",
+    "torch>=2.5,<3.0",
+    "uvicorn[standard]>=0.34,<1.0",
+]
+worker = [
+    "docling>=2.20,<3.0",
+    "fastembed>=0.5,<1.0",
+    "sentence-transformers>=3.4,<6.0",
+    "torch>=2.5,<3.0",
+    "torchvision>=0.20,<1.0",
+]
+frontend = [
+    "httpx>=0.28,<1.0",
+    "streamlit>=1.42,<2.0",
+]
+dev = [
+    "mypy>=1.15,<2.0",
+    "pytest>=8.3,<10.0",
+    "pytest-asyncio>=0.25,<2.0",
+    "pytest-cov>=6.0,<8.0",
+    "reportlab>=4.3,<5.0",
+    "python-docx>=1.1,<2.0",
+    "python-pptx>=1.0,<2.0",
+    "ruff>=0.9,<1.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP", "B", "SIM", "RUF"]
+ignore = ["B008"]  # FastAPI Depends() in argument defaults
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "backend",
+    "database",
+    "ingestion",
+    "messaging",
+    "rag",
+    "storage",
+    "frontend",
+    "eval",
+    "scripts",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"migrations/versions/*.py" = ["E501", "W291"]
+"frontend/pages/*.py" = ["N999"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+ignore_missing_imports = true
+exclude = ["migrations/", "frontend/"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "integration: end-to-end integration tests requiring Docker services and AWS dev resources",
+    "e2e: full-stack tests including Amazon Bedrock",
+]
+addopts = "-m 'not integration and not e2e' --strict-markers"

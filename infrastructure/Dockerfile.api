@@ -1,0 +1,77 @@
+# ==============================================================================
+# Dockerfile.api — FastAPI Backend + BGE-small + BM25 + bge-reranker-base
+# Separate dependency group: NO Docling, NO Streamlit.
+# ==============================================================================
+FROM python:3.12-slim AS builder
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_CACHE_DIR=/root/.cache/uv \
+    UV_HTTP_TIMEOUT=300 \
+    UV_HTTP_RETRIES=5 \
+    UV_CONCURRENT_DOWNLOADS=8
+
+COPY pyproject.toml uv.lock .python-version ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project --group api
+
+# Optional: bake HuggingFace & FastEmbed models into image at build time
+ARG BAKE_MODELS=true
+ENV HF_HOME=/opt/models/hf \
+    FASTEMBED_CACHE_PATH=/opt/models/fastembed
+RUN if [ "$BAKE_MODELS" = "true" ]; then \
+      mkdir -p /opt/models/hf /opt/models/fastembed && \
+      /app/.venv/bin/python -c "\
+from sentence_transformers import SentenceTransformer, CrossEncoder; \
+from fastembed import SparseTextEmbedding; \
+SentenceTransformer('BAAI/bge-small-en-v1.5'); \
+CrossEncoder('BAAI/bge-reranker-base'); \
+SparseTextEmbedding('Qdrant/bm25'); \
+print('Baked API models successfully')"; \
+    else \
+      mkdir -p /opt/models/hf /opt/models/fastembed; \
+    fi
+
+# ------------------------------------------------------------------------------
+FROM python:3.12-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system appuser \
+    && useradd --system --gid appuser --create-home appuser
+
+WORKDIR /app
+
+COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
+COPY --from=builder --chown=appuser:appuser /opt/models /opt/models
+
+COPY --chown=appuser:appuser backend ./backend
+COPY --chown=appuser:appuser database ./database
+COPY --chown=appuser:appuser messaging ./messaging
+COPY --chown=appuser:appuser rag ./rag
+COPY --chown=appuser:appuser storage ./storage
+COPY --chown=appuser:appuser migrations ./migrations
+COPY --chown=appuser:appuser alembic.ini ./alembic.ini
+COPY --chown=appuser:appuser infrastructure/api-entrypoint.sh ./api-entrypoint.sh
+RUN chmod +x /app/api-entrypoint.sh
+
+ARG BAKE_MODELS=true
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    HF_HOME=/opt/models/hf \
+    HF_HUB_OFFLINE=${BAKE_MODELS} \
+    FASTEMBED_CACHE_PATH=/opt/models/fastembed \
+    OMP_NUM_THREADS=2
+
+USER appuser
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=90s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8000/api/v1/health/live || exit 1
+
+ENTRYPOINT ["/app/api-entrypoint.sh"]

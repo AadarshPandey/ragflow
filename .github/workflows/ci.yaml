@@ -1,0 +1,219 @@
+name: CI & AWS Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python-checks:
+    name: Lint, Typecheck & Test (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag
+          POSTGRES_DB: rag
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and dependencies
+        run: uv sync --frozen --python 3.12 --group api --group worker --group frontend --group dev
+
+      - name: Ruff lint & format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Mypy static type check
+        run: uv run mypy backend database ingestion messaging rag storage eval scripts
+
+      - name: Run Alembic migrations
+        env:
+          RAG_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag
+        run: uv run alembic upgrade head
+
+      - name: Run unit & API test suite with coverage (>= 70%)
+        env:
+          RAG_ENV: test
+          RAG_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag
+          RAG_LOAD_MODELS_ON_STARTUP: "false"
+        run: |
+          uv run pytest \
+            --cov=backend/services \
+            --cov=rag \
+            --cov=eval \
+            --cov=messaging \
+            --cov=storage \
+            --cov=ingestion \
+            --cov-report=term-missing \
+            --cov-fail-under=70
+
+      - name: Run offline synthetic retrieval smoke test
+        run: uv run python -m eval.retrieval --mode offline --output-dir ""
+
+  terraform-validate:
+    name: Terraform Format & Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Terraform fmt & validate
+        working-directory: infrastructure/terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+  compose-validate:
+    name: Docker Compose Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate Docker Compose syntax
+        run: docker compose -f infrastructure/docker-compose.yml config -q
+
+  deploy:
+    name: Deploy AWS Stack (Terraform OIDC)
+    runs-on: ubuntu-latest
+    needs: [python-checks, terraform-validate, compose-validate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_AWS_DEPLOY == 'true'
+    concurrency:
+      group: terraform-aws-state
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_environment: ${{ vars.TF_VAR_ENVIRONMENT || 'demo' }}
+      TF_VAR_aws_region: us-east-1
+      TF_VAR_budget_limit_usd: ${{ vars.TF_VAR_BUDGET_LIMIT_USD || '1.15' }}
+      TF_VAR_qdrant_shutdown_minutes: ${{ vars.TF_VAR_QDRANT_SHUTDOWN_MINUTES || '180' }}
+      TF_VAR_alert_email: ${{ vars.TF_VAR_ALERT_EMAIL || '' }}
+      TF_VAR_admin_email: ${{ vars.TF_VAR_ADMIN_EMAIL || 'admin@ragplatform.local' }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN || 'arn:aws:iam::070008302468:role/ragflow-github-terraform-deployer' }}
+          aws-region: us-east-1
+          role-session-name: github-actions-deploy
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Terraform Init (Remote S3 State + Lockfile)
+        working-directory: infrastructure/terraform
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        working-directory: infrastructure/terraform
+        run: terraform validate
+
+      - name: Bootstrap ECR Repositories & S3 Bucket
+        working-directory: infrastructure/terraform
+        run: terraform apply -target=module.storage -auto-approve -input=false
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Resolve ECR URLs & Image Tag
+        id: ecr
+        working-directory: infrastructure/terraform
+        run: |
+          URLS_JSON="$(terraform output -json ecr_repository_urls)"
+          echo "api_repo=$(echo "$URLS_JSON" | jq -r .api)" >> "$GITHUB_OUTPUT"
+          echo "worker_repo=$(echo "$URLS_JSON" | jq -r .worker)" >> "$GITHUB_OUTPUT"
+          echo "frontend_repo=$(echo "$URLS_JSON" | jq -r .frontend)" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & Push API Image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: infrastructure/Dockerfile.api
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.ecr.outputs.api_repo }}:${{ steps.ecr.outputs.image_tag }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build & Push Worker Image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: infrastructure/Dockerfile.worker
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.ecr.outputs.worker_repo }}:${{ steps.ecr.outputs.image_tag }}
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+      - name: Build & Push Frontend Image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: infrastructure/Dockerfile.frontend
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.ecr.outputs.frontend_repo }}:${{ steps.ecr.outputs.image_tag }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Terraform Plan
+        working-directory: infrastructure/terraform
+        run: |
+          terraform plan -input=false -out=tfplan \
+            -var="image_tag=${{ steps.ecr.outputs.image_tag }}"
+
+      - name: Terraform Apply
+        working-directory: infrastructure/terraform
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Publish Deployment Summary
+        working-directory: infrastructure/terraform
+        run: |
+          {
+            echo "### AWS Deployment Complete"
+            echo "- **Image Tag:** \`${{ steps.ecr.outputs.image_tag }}\`"
+            echo "- **App URL:** $(terraform output -raw app_url)"
+            echo "- **API Docs:** $(terraform output -raw api_docs_url)"
+            echo ""
+            echo "> **Cost Reminder:** Run the manual **Destroy AWS Stack** workflow (\`destroy.yaml\`) after your <= 3-hour session and set repo variable \`ENABLE_AWS_DEPLOY=false\` (or remove it) so future pushes to \`main\` do not redeploy."
+          } >> "$GITHUB_STEP_SUMMARY"
