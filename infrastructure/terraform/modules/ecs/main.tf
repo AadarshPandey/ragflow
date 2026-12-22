@@ -483,6 +483,7 @@ resource "aws_ecs_service" "api" {
   cluster                           = aws_ecs_cluster.this.id
   task_definition                   = aws_ecs_task_definition.api.arn
   desired_count                     = 1
+  force_delete                      = true
   health_check_grace_period_seconds = 90
 
   capacity_provider_strategy {
@@ -507,7 +508,7 @@ resource "aws_ecs_service" "api" {
     container_port   = 8000
   }
 
-  depends_on = [aws_lb_listener.http]
+  depends_on = [aws_lb_listener.http, aws_ecs_cluster_capacity_providers.this]
 }
 
 resource "aws_ecs_service" "frontend" {
@@ -515,6 +516,7 @@ resource "aws_ecs_service" "frontend" {
   cluster                           = aws_ecs_cluster.this.id
   task_definition                   = aws_ecs_task_definition.frontend.arn
   desired_count                     = 1
+  force_delete                      = true
   health_check_grace_period_seconds = 60
 
   capacity_provider_strategy {
@@ -539,7 +541,7 @@ resource "aws_ecs_service" "frontend" {
     container_port   = 8501
   }
 
-  depends_on = [aws_lb_listener.http]
+  depends_on = [aws_lb_listener.http, aws_ecs_cluster_capacity_providers.this]
 }
 
 resource "aws_ecs_service" "worker" {
@@ -547,6 +549,7 @@ resource "aws_ecs_service" "worker" {
   cluster         = aws_ecs_cluster.this.id
   task_definition = aws_ecs_task_definition.worker.arn
   desired_count   = 0
+  force_delete    = true
 
   capacity_provider_strategy {
     capacity_provider = "FARGATE_SPOT"
@@ -567,6 +570,8 @@ resource "aws_ecs_service" "worker" {
   lifecycle {
     ignore_changes = [desired_count]
   }
+
+  depends_on = [aws_ecs_cluster_capacity_providers.this]
 }
 
 # --- Auto-scale Ingestion Worker on SQS FIFO Queue Depth (0 -> worker_max_count) ---
