@@ -1,4 +1,4 @@
-"""Unit tests for dense/sparse embeddings, reranker, Qdrant named-vector store, and indexer."""
+"""Unit tests for LangChain embeddings, BaseDocumentCompressor reranker, Qdrant store & indexer."""
 
 from __future__ import annotations
 
@@ -6,8 +6,13 @@ import hashlib
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+from botocore.exceptions import ClientError
+from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
+from langchain_qdrant import SparseEmbeddings, SparseVector
 from qdrant_client import QdrantClient
 from sqlalchemy import text
 
@@ -26,13 +31,22 @@ from ingestion.indexer import DocumentIndexer
 from ingestion.worker import IngestionWorker
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import ReceivedSQSMessage
-from rag.embeddings import HybridEmbeddingProvider, SparseVectorData
-from rag.reranker import CrossEncoderReranker
-from rag.vector_store import QdrantVectorStore, RetrievedChunk, deterministic_point_id
+from rag.embeddings import BGE_QUERY_INSTRUCTION, HybridEmbeddings, build_embeddings
+from rag.reranker import (
+    MAX_BEDROCK_RERANK_DOCS,
+    BedrockDocumentReranker,
+    RerankerUnavailableError,
+    build_bedrock_rerank_arn,
+)
+from rag.vector_store import RAGVectorStore, deterministic_point_id, document_to_retrieved_chunk
+
+pytestmark = pytest.mark.filterwarnings(
+    "error::langchain_core._api.deprecation.LangChainDeprecationWarning"
+)
 
 
-class DeterministicFakeEmbeddings:
-    """Fast, deterministic dense + sparse encoder for unit/service tests."""
+class DeterministicDenseEmbeddings(Embeddings):
+    """Fast, deterministic LangChain dense Embeddings fake for unit/service tests."""
 
     def __init__(self, dim: int = 8) -> None:
         self._dim = dim
@@ -45,7 +59,17 @@ class DeterministicFakeEmbeddings:
         norm = sum(v * v for v in vec) ** 0.5 or 1.0
         return [v / norm for v in vec]
 
-    def _sparse_for(self, text_value: str) -> SparseVectorData:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._dense_for(t) for t in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._dense_for(text)
+
+
+class DeterministicSparseEmbeddings(SparseEmbeddings):
+    """Fast, deterministic LangChain SparseEmbeddings fake for unit/service tests."""
+
+    def _sparse_for(self, text_value: str) -> SparseVector:
         counts: dict[int, float] = {}
         for tok in text_value.lower().split():
             cleaned = tok.strip(".,!?;:()")
@@ -54,13 +78,21 @@ class DeterministicFakeEmbeddings:
             idx = int(hashlib.md5(cleaned.encode()).hexdigest(), 16) % 10000
             counts[idx] = counts.get(idx, 0.0) + 1.0
         indices = sorted(counts.keys())
-        return SparseVectorData(indices=indices, values=[counts[i] for i in indices])
+        return SparseVector(indices=indices, values=[counts[i] for i in indices])
 
-    def embed_documents(self, texts: list[str]) -> tuple[list[list[float]], list[SparseVectorData]]:
-        return [self._dense_for(t) for t in texts], [self._sparse_for(t) for t in texts]
+    def embed_documents(self, texts: list[str]) -> list[SparseVector]:
+        return [self._sparse_for(t) for t in texts]
 
-    def embed_query(self, query: str) -> tuple[list[float], SparseVectorData]:
-        return self._dense_for(query), self._sparse_for(query)
+    def embed_query(self, text: str) -> SparseVector:
+        return self._sparse_for(text)
+
+
+def build_deterministic_fake_embeddings(dim: int = 8) -> HybridEmbeddings:
+    """Create a deterministic HybridEmbeddings bundle for tests."""
+    return HybridEmbeddings(
+        dense=DeterministicDenseEmbeddings(dim=dim),
+        sparse=DeterministicSparseEmbeddings(),
+    )
 
 
 def test_deterministic_point_id_is_stable() -> None:
@@ -76,13 +108,12 @@ def test_deterministic_point_id_is_stable() -> None:
 async def test_qdrant_named_vectors_hybrid_rrf_scroll_and_enable_disable() -> None:
     settings = Settings(env="test", embedding_dim=8, qdrant_collection="test_hybrid_chunks")
     qdrant = QdrantClient(":memory:")
-    store = QdrantVectorStore(settings, client=qdrant)
+    embeddings = build_deterministic_fake_embeddings(dim=8)
+    store = RAGVectorStore(settings, embeddings=embeddings, client=qdrant)
     await store.ensure_collection()
     assert await store.check_ready() is True
 
-    embeddings = DeterministicFakeEmbeddings(dim=8)
     indexer = DocumentIndexer(store)
-
     kb_id = uuid.uuid4()
     doc_a = uuid.uuid4()
     doc_b = uuid.uuid4()
@@ -103,7 +134,6 @@ async def test_qdrant_named_vectors_hybrid_rrf_scroll_and_enable_disable() -> No
             token_count=13,
         ),
     ]
-    dense_a, sparse_a = embeddings.embed_documents([c.text for c in chunks_a])
     count_a = await indexer.index_document_chunks(
         document_id=doc_a,
         knowledge_base_id=kb_id,
@@ -111,12 +141,9 @@ async def test_qdrant_named_vectors_hybrid_rrf_scroll_and_enable_disable() -> No
         is_enabled=True,
         doc_metadata={"department": "platform"},
         chunks=chunks_a,
-        dense_vectors=dense_a,
-        sparse_vectors=sparse_a,
     )
     assert count_a == 2
 
-    # Index a second document that is initially enabled
     chunks_b = [
         DocumentChunk(
             chunk_index=0,
@@ -126,7 +153,6 @@ async def test_qdrant_named_vectors_hybrid_rrf_scroll_and_enable_disable() -> No
             token_count=8,
         )
     ]
-    dense_b, sparse_b = embeddings.embed_documents([c.text for c in chunks_b])
     await indexer.index_document_chunks(
         document_id=doc_b,
         knowledge_base_id=kb_id,
@@ -134,52 +160,76 @@ async def test_qdrant_named_vectors_hybrid_rrf_scroll_and_enable_disable() -> No
         is_enabled=True,
         doc_metadata={"department": "infra"},
         chunks=chunks_b,
-        dense_vectors=dense_b,
-        sparse_vectors=sparse_b,
     )
 
     # Scroll preview ordered by chunk_index
     preview, total = await store.scroll_document_chunks(doc_a, page=1, page_size=10)
     assert total == 2
     assert [c["chunk_index"] for c in preview] == [0, 1]
+    assert preview[0]["is_enabled"] is True
 
-    # Hybrid RRF query should rank exact error code chunk #1
-    q_dense, q_sparse = embeddings.embed_query("ERR-9042 SQS visibility timeout")
+    # Hybrid RRF query ranks exact error code chunk #1 and populates Document metadata
     hits = await store.hybrid_search(
-        dense_vector=q_dense,
-        sparse_vector=q_sparse,
+        query="ERR-9042 SQS visibility timeout",
         kb_ids=[kb_id],
         candidate_k=10,
     )
     assert len(hits) >= 1
-    assert hits[0].document_id == str(doc_a)
-    assert "ERR-9042" in hits[0].content
+    first_chunk = document_to_retrieved_chunk(hits[0])
+    assert first_chunk.document_id == str(doc_a)
+    assert "ERR-9042" in first_chunk.content
+    assert first_chunk.rrf_rank == 1
 
-    # Metadata filter narrows to department="infra"
+    # Dense-only baseline search works for eval comparisons
+    dense_hits = await store.dense_search(
+        query="Kubernetes ingress TLS",
+        kb_ids=[kb_id],
+        top_k=5,
+    )
+    assert len(dense_hits) >= 1
+
+    # Nested metadata filter narrows to department="infra"
     infra_hits = await store.hybrid_search(
-        dense_vector=q_dense,
-        sparse_vector=q_sparse,
+        query="ERR-9042 SQS visibility timeout",
         kb_ids=[kb_id],
         candidate_k=10,
         metadata_filter={"department": "infra"},
     )
-    assert all(h.document_id == str(doc_b) for h in infra_hits)
+    assert len(infra_hits) >= 1
+    assert all(h.metadata["document_id"] == str(doc_b) for h in infra_hits)
 
-    # Disabling doc_a hides it from retrieval without deleting points
+    # Updating user metadata maps into nested doc_metadata without clobbering sibling keys
+    await store.update_document_payload(doc_b, {"metadata": {"department": "sre"}})
+    sre_hits = await store.hybrid_search(
+        query="Kubernetes ingress TLS",
+        kb_ids=[kb_id],
+        candidate_k=10,
+        metadata_filter={"department": "sre"},
+    )
+    assert len(sre_hits) == 1
+    assert sre_hits[0].metadata["document_name"] == "legacy.pdf"
+
+    # Disabling doc_a hides it from retrieval without deleting points or sibling metadata
     await store.update_document_payload(doc_a, {"is_enabled": False})
     after_disable = await store.hybrid_search(
-        dense_vector=q_dense,
-        sparse_vector=q_sparse,
+        query="ERR-9042 SQS visibility timeout",
         kb_ids=[kb_id],
         candidate_k=10,
     )
-    assert all(h.document_id != str(doc_a) for h in after_disable)
+    assert all(h.metadata["document_id"] != str(doc_a) for h in after_disable)
 
     # Deleting doc_a removes its points
     await store.delete_by_document(doc_a)
     preview_after_del, total_after_del = await store.scroll_document_chunks(doc_a)
     assert total_after_del == 0
     assert preview_after_del == []
+
+    # Deleting KB removes remaining points
+    await store.delete_by_kb(kb_id)
+    preview_b, total_b = await store.scroll_document_chunks(doc_b)
+    assert total_b == 0
+    assert preview_b == []
+    store.close()
 
 
 @pytest.mark.asyncio
@@ -190,7 +240,8 @@ async def test_worker_full_parse_chunk_embed_and_index_reaches_indexed() -> None
         await db.dispose()
         pytest.skip("PostgreSQL container not running")
 
-    store = QdrantVectorStore(settings, client=QdrantClient(":memory:"))
+    embeddings = build_deterministic_fake_embeddings(dim=8)
+    store = RAGVectorStore(settings, embeddings=embeddings, client=QdrantClient(":memory:"))
     await store.ensure_collection()
 
     try:
@@ -217,8 +268,8 @@ async def test_worker_full_parse_chunk_embed_and_index_reaches_indexed() -> None
                 embedding_model=settings.embedding_model,
                 chunk_method=ChunkMethod.GENERAL,
                 chunk_max_tokens=448,
-                retrieval_candidates=30,
-                retrieval_top_k=6,
+                retrieval_candidates=50,
+                retrieval_top_k=5,
                 score_threshold=0.35,
             )
             doc_id = uuid.uuid4()
@@ -277,7 +328,6 @@ async def test_worker_full_parse_chunk_embed_and_index_reaches_indexed() -> None
                 max_tokens=448,
                 tokenizer=_FallbackWhitespaceTokenizer(max_tokens=448),
             ),
-            embedder=DeterministicFakeEmbeddings(dim=8),
             indexer=DocumentIndexer(store),
         )
 
@@ -313,7 +363,6 @@ async def test_worker_full_parse_chunk_embed_and_index_reaches_indexed() -> None
             assert refreshed_doc.chunk_count > 0
             assert refreshed_kb.chunk_count == refreshed_doc.chunk_count
             assert refreshed_job.status == JobStatus.SUCCEEDED
-            assert "embed_ms" in refreshed_job.stage_timings
             assert "index_ms" in refreshed_job.stage_timings
 
         chunks, total = await store.scroll_document_chunks(doc.id)
@@ -325,57 +374,123 @@ async def test_worker_full_parse_chunk_embed_and_index_reaches_indexed() -> None
 
 
 @pytest.mark.asyncio
-async def test_reranker_and_embedding_provider_wrapper_units() -> None:
-    import numpy as np
+async def test_reranker_compressor_and_embeddings_factory_units() -> None:
+    class _FakeBedrockAgentRuntime:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.error: Exception | None = None
 
-    class _FakeCrossModel:
-        def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
-            return [0.91 if "target" in doc else 0.12 for _q, doc in pairs]
+        def rerank(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(kwargs)
+            if self.error is not None:
+                raise self.error
+            sources = kwargs["sources"]
+            top_n = kwargs["rerankingConfiguration"]["bedrockRerankingConfiguration"][
+                "numberOfResults"
+            ]
+            scored: list[dict[str, Any]] = []
+            for idx, src in enumerate(sources):
+                text_val = src["inlineDocumentSource"]["textDocument"]["text"]
+                score = 0.91 if "target" in text_val else 0.12
+                scored.append({"index": idx, "relevanceScore": score})
+            scored.sort(key=lambda item: float(item["relevanceScore"]), reverse=True)
+            return {"results": scored[:top_n]}
 
-    reranker = CrossEncoderReranker(model=_FakeCrossModel())
-    c1 = RetrievedChunk("1", "d1", "k1", "a.pdf", 0, "irrelevant chunk", [1], [])
-    c2 = RetrievedChunk("2", "d2", "k1", "b.pdf", 0, "contains target answer", [2], [])
-    ranked = await reranker.rerank("target", [c1, c2], top_k=2, score_threshold=0.35)
+    assert (
+        build_bedrock_rerank_arn("amazon.rerank-v1:0", "us-west-2")
+        == "arn:aws:bedrock:us-west-2::foundation-model/amazon.rerank-v1:0"
+    )
+    assert (
+        build_bedrock_rerank_arn(
+            "arn:aws:bedrock:us-west-2::foundation-model/amazon.rerank-v1:0", "us-west-2"
+        )
+        == "arn:aws:bedrock:us-west-2::foundation-model/amazon.rerank-v1:0"
+    )
+
+    fake_client = _FakeBedrockAgentRuntime()
+    settings = Settings(
+        env="test",
+        aws_region="us-west-2",
+        reranker_model="amazon.rerank-v1:0",
+        retrieval_top_k=5,
+        score_threshold=0.35,
+    )
+    reranker = BedrockDocumentReranker.from_settings(settings, client=fake_client).with_overrides(
+        top_n=2
+    )
+    d1 = Document(page_content="irrelevant chunk", metadata={"chunk_id": "1"})
+    d2 = Document(page_content="contains target answer", metadata={"chunk_id": "2"})
+
+    # Empty candidate list makes ZERO Bedrock Rerank calls
+    assert list(await reranker.acompress_documents([], "target")) == []
+    assert len(fake_client.calls) == 0
+
+    ranked = list(await reranker.acompress_documents([d1, d2], "target"))
     assert len(ranked) == 1
-    assert ranked[0].chunk_id == "2"
-    assert ranked[0].rerank_score == 0.91
+    assert ranked[0].metadata["chunk_id"] == "2"
+    assert ranked[0].metadata["rerank_score"] == 0.91
+    assert ranked[0].metadata["relevance_score"] == 0.91
+    # Original input Document metadata is not mutated
+    assert "rerank_score" not in d2.metadata
 
-    class _FakeSparseOut:
-        def __init__(self) -> None:
-            self.indices = np.array([1, 5])
-            self.values = np.array([0.8, 0.4])
+    # Verify Bedrock Rerank request payload & ARN
+    req = fake_client.calls[0]
+    cfg = req["rerankingConfiguration"]["bedrockRerankingConfiguration"]
+    assert (
+        cfg["modelConfiguration"]["modelArn"]
+        == "arn:aws:bedrock:us-west-2::foundation-model/amazon.rerank-v1:0"
+    )
+    assert cfg["numberOfResults"] == 2
+    assert len(req["sources"]) == 2
 
-    class _FakeDense:
-        def __init__(self) -> None:
-            self.last_prompt: str | None = None
+    # with_overrides returns shallow copy sharing initialized BedrockRerank client
+    strict = reranker.with_overrides(top_n=1, score_threshold=0.95)
+    assert strict.reranker is reranker.reranker
+    assert list(await strict.acompress_documents([d1, d2], "target")) == []
 
-        def encode(
-            self,
-            inputs: list[str] | str,
-            *,
-            prompt: str | None = None,
-            **_kwargs: object,
-        ) -> np.ndarray:
-            self.last_prompt = prompt
-            if isinstance(inputs, str):
-                return np.array([0.5, 0.5], dtype=float)
-            return np.array([[0.5, 0.5] for _ in inputs], dtype=float)
+    # Enforces single-query 100-doc cap for Amazon Bedrock Rerank pricing guard
+    many_docs = [
+        Document(page_content=f"chunk {i}", metadata={"chunk_id": str(i)})
+        for i in range(MAX_BEDROCK_RERANK_DOCS + 5)
+    ]
+    await reranker.acompress_documents(many_docs, "target")
+    assert len(fake_client.calls[-1]["sources"]) == MAX_BEDROCK_RERANK_DOCS
 
-    class _FakeSparse:
-        def embed(self, texts: list[str]) -> list[_FakeSparseOut]:
-            return [_FakeSparseOut() for _ in texts]
+    # AccessDeniedException translates to non-retryable RerankerUnavailableError with IAM hint
+    fake_client.error = ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "Not authorized"}},
+        "Rerank",
+    )
+    with pytest.raises(RerankerUnavailableError) as denied_exc:
+        await reranker.acompress_documents([d1, d2], "target")
+    assert denied_exc.value.retryable is False
+    assert "bedrock:Rerank" in str(denied_exc.value)
+    assert "bedrock:InvokeModel" in str(denied_exc.value)
 
-        def query_embed(self, _q: str) -> list[_FakeSparseOut]:
-            return [_FakeSparseOut()]
+    # Verify build_embeddings configures HuggingFaceEmbeddings (BGE query prompt) + FastEmbedSparse
+    captured: dict[str, Any] = {}
 
-    fake_dense = _FakeDense()
-    provider = HybridEmbeddingProvider(dense_encoder=fake_dense, sparse_encoder=_FakeSparse())
-    d_vecs, s_vecs = provider.embed_documents(["hello"])
-    assert d_vecs == [[0.5, 0.5]]
-    assert fake_dense.last_prompt is None
-    assert s_vecs[0].indices == [1, 5]
-    qd, qs = provider.embed_query("hello")
-    assert qd == [0.5, 0.5]
-    assert fake_dense.last_prompt is not None
-    assert "searching relevant passages" in fake_dense.last_prompt
-    assert qs.values == [0.8, 0.4]
+    def _fake_hf(**kwargs: Any) -> Embeddings:
+        captured["hf"] = kwargs
+        return DeterministicDenseEmbeddings(dim=4)
+
+    def _fake_sparse(**kwargs: Any) -> SparseEmbeddings:
+        captured["sparse"] = kwargs
+        return DeterministicSparseEmbeddings()
+
+    settings = Settings(env="test", embedding_batch_size=16)
+    with (
+        patch("rag.embeddings.HuggingFaceEmbeddings", side_effect=_fake_hf),
+        patch("rag.embeddings.FastEmbedSparse", side_effect=_fake_sparse),
+    ):
+        bundle = build_embeddings(settings)
+
+    assert isinstance(bundle.dense, Embeddings)
+    assert isinstance(bundle.sparse, SparseEmbeddings)
+    assert captured["hf"]["model_name"] == settings.embedding_model
+    assert captured["hf"]["encode_kwargs"]["normalize_embeddings"] is True
+    assert captured["hf"]["encode_kwargs"]["batch_size"] == 16
+    assert "prompt" not in captured["hf"]["encode_kwargs"]
+    assert captured["hf"]["query_encode_kwargs"]["prompt"] == BGE_QUERY_INSTRUCTION
+    assert captured["hf"]["query_encode_kwargs"]["normalize_embeddings"] is True
+    assert captured["sparse"]["model_name"] == settings.sparse_model

@@ -1,5 +1,5 @@
 # ==============================================================================
-# Dockerfile.api — FastAPI Backend + BGE-small + BM25 + bge-reranker-base
+# Dockerfile.api — FastAPI Backend + BGE-small + BM25 (Rerank & LLM via Amazon Bedrock)
 # Separate dependency group: NO Docling, NO Streamlit.
 # ==============================================================================
 FROM python:3.12-slim AS builder
@@ -26,10 +26,9 @@ ENV HF_HOME=/opt/models/hf \
 RUN if [ "$BAKE_MODELS" = "true" ]; then \
       mkdir -p /opt/models/hf /opt/models/fastembed && \
       /app/.venv/bin/python -c "\
-from sentence_transformers import SentenceTransformer, CrossEncoder; \
+from sentence_transformers import SentenceTransformer; \
 from fastembed import SparseTextEmbedding; \
 SentenceTransformer('BAAI/bge-small-en-v1.5'); \
-CrossEncoder('BAAI/bge-reranker-base'); \
 SparseTextEmbedding('Qdrant/bm25'); \
 print('Baked API models successfully')"; \
     else \
@@ -52,6 +51,7 @@ COPY --from=builder --chown=appuser:appuser /opt/models /opt/models
 
 COPY --chown=appuser:appuser backend ./backend
 COPY --chown=appuser:appuser database ./database
+COPY --chown=appuser:appuser ingestion/__init__.py ingestion/reaper.py ./ingestion/
 COPY --chown=appuser:appuser messaging ./messaging
 COPY --chown=appuser:appuser rag ./rag
 COPY --chown=appuser:appuser storage ./storage

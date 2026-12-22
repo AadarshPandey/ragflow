@@ -1,6 +1,7 @@
 # ==============================================================================
-# ECS Fargate Module: ALB + API (2vCPU/4GB) + Worker (SQS Auto-Scaled 0->N) + Frontend
-# Uses FARGATE_SPOT to stay under the INR 100 / 3-hr budget cap.
+# ECS Fargate Module: ALB + API (2vCPU/4GB On-Demand) + Frontend (On-Demand)
+# + Worker (2vCPU/8GB FARGATE_SPOT, SQS Auto-Scaled 0->N with in-flight guard)
+# Stays well under the INR 100 / 3-hr interview session budget cap.
 # ==============================================================================
 
 variable "name_prefix" { type = string }
@@ -22,14 +23,33 @@ variable "sqs_dlq_url" { type = string }
 variable "sqs_dlq_arn" { type = string }
 variable "database_url_secret_arn" { type = string }
 variable "app_secrets_arn" { type = string }
-variable "qdrant_private_ip" { type = string }
+variable "qdrant_url" {
+  type    = string
+  default = ""
+}
 variable "bedrock_model_id" { type = string }
+variable "bedrock_rerank_model_id" { type = string }
 variable "bedrock_region" { type = string }
 variable "admin_email" { type = string }
 variable "worker_max_count" { type = number }
 variable "acm_certificate_arn" {
   type    = string
   default = ""
+}
+
+data "aws_caller_identity" "current" {}
+
+locals {
+  bedrock_is_inference_profile = can(regex("^(us|eu|apac|global)\\.", var.bedrock_model_id))
+  bedrock_foundation_model_id  = replace(var.bedrock_model_id, "/^(us|eu|apac|global)\\./", "")
+  bedrock_iam_resources = local.bedrock_is_inference_profile ? [
+    "arn:aws:bedrock:${var.bedrock_region}:${data.aws_caller_identity.current.account_id}:inference-profile/${var.bedrock_model_id}",
+    "arn:aws:bedrock:*::foundation-model/${local.bedrock_foundation_model_id}",
+    ] : [
+    "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_model_id}",
+  ]
+  bedrock_rerank_iam_resource = startswith(var.bedrock_rerank_model_id, "arn:") ? var.bedrock_rerank_model_id : "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_rerank_model_id}"
+  qdrant_url                  = trimsuffix(trimspace(var.qdrant_url), "/")
 }
 
 resource "aws_cloudwatch_log_group" "api" {
@@ -139,9 +159,15 @@ resource "aws_iam_role_policy" "api_task" {
           "bedrock:InvokeModel",
           "bedrock:InvokeModelWithResponseStream"
         ]
-        Resource = [
-          "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_model_id}"
-        ]
+        Resource = concat(
+          local.bedrock_iam_resources,
+          [local.bedrock_rerank_iam_resource]
+        )
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["bedrock:Rerank"]
+        Resource = "*"
       }
     ]
   })
@@ -335,9 +361,15 @@ resource "aws_ecs_task_definition" "api" {
         { name = "RAG_S3_BUCKET", value = var.s3_bucket_name },
         { name = "RAG_SQS_QUEUE_URL", value = var.sqs_queue_url },
         { name = "RAG_SQS_DLQ_URL", value = var.sqs_dlq_url },
-        { name = "RAG_QDRANT_URL", value = "http://${var.qdrant_private_ip}:6333" },
+        { name = "RAG_QDRANT_URL", value = local.qdrant_url },
         { name = "RAG_BEDROCK_MODEL_ID", value = var.bedrock_model_id },
         { name = "RAG_BEDROCK_REGION", value = var.bedrock_region },
+        { name = "RAG_RERANKER_MODEL", value = var.bedrock_rerank_model_id },
+        { name = "RAG_BEDROCK_RERANK_REGION", value = var.bedrock_region },
+        { name = "RAG_RETRIEVAL_CANDIDATES", value = "50" },
+        { name = "RAG_RETRIEVAL_TOP_K", value = "5" },
+        { name = "RAG_DB_POOL_SIZE", value = "5" },
+        { name = "RAG_DB_MAX_OVERFLOW", value = "5" },
         { name = "RAG_ADMIN_EMAIL", value = var.admin_email },
       ]
       secrets = [
@@ -356,6 +388,13 @@ resource "aws_ecs_task_definition" "api" {
       }
     }
   ])
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^https://.+", local.qdrant_url))
+      error_message = "qdrant_url must be a valid https:// Qdrant Cloud endpoint URL (set GitHub Actions variable TF_VAR_QDRANT_URL or local terraform.tfvars)."
+    }
+  }
 }
 
 resource "aws_ecs_task_definition" "worker" {
@@ -378,7 +417,9 @@ resource "aws_ecs_task_definition" "worker" {
         { name = "RAG_S3_BUCKET", value = var.s3_bucket_name },
         { name = "RAG_SQS_QUEUE_URL", value = var.sqs_queue_url },
         { name = "RAG_SQS_DLQ_URL", value = var.sqs_dlq_url },
-        { name = "RAG_QDRANT_URL", value = "http://${var.qdrant_private_ip}:6333" },
+        { name = "RAG_QDRANT_URL", value = local.qdrant_url },
+        { name = "RAG_DB_POOL_SIZE", value = "2" },
+        { name = "RAG_DB_MAX_OVERFLOW", value = "2" },
       ]
       secrets = [
         { name = "RAG_DATABASE_URL", valueFrom = var.database_url_secret_arn },
@@ -394,6 +435,13 @@ resource "aws_ecs_task_definition" "worker" {
       }
     }
   ])
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^https://.+", local.qdrant_url))
+      error_message = "qdrant_url must be a valid https:// Qdrant Cloud endpoint URL (set GitHub Actions variable TF_VAR_QDRANT_URL or local terraform.tfvars)."
+    }
+  }
 }
 
 resource "aws_ecs_task_definition" "frontend" {
@@ -438,8 +486,13 @@ resource "aws_ecs_service" "api" {
   health_check_grace_period_seconds = 90
 
   capacity_provider_strategy {
-    capacity_provider = "FARGATE_SPOT"
+    capacity_provider = "FARGATE"
     weight            = 100
+  }
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
   }
 
   network_configuration {
@@ -465,8 +518,13 @@ resource "aws_ecs_service" "frontend" {
   health_check_grace_period_seconds = 60
 
   capacity_provider_strategy {
-    capacity_provider = "FARGATE_SPOT"
+    capacity_provider = "FARGATE"
     weight            = 100
+  }
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
   }
 
   network_configuration {
@@ -493,6 +551,11 @@ resource "aws_ecs_service" "worker" {
   capacity_provider_strategy {
     capacity_provider = "FARGATE_SPOT"
     weight            = 100
+  }
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
   }
 
   network_configuration {
@@ -569,15 +632,41 @@ resource "aws_cloudwatch_metric_alarm" "sqs_scale_out" {
 
 resource "aws_cloudwatch_metric_alarm" "sqs_scale_in" {
   alarm_name          = "${var.name_prefix}-sqs-depth-empty"
+  alarm_description   = "Scale worker to 0 only when both visible and in-flight SQS messages are 0 for 10 min"
   comparison_operator = "LessThanOrEqualToThreshold"
   evaluation_periods  = 10
-  metric_name         = "ApproximateNumberOfMessagesVisible"
-  namespace           = "AWS/SQS"
-  period              = 60
-  statistic           = "Maximum"
   threshold           = 0
-  dimensions          = { QueueName = var.sqs_queue_name }
+  treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_appautoscaling_policy.worker_scale_in.arn]
+
+  metric_query {
+    id          = "total_backlog"
+    expression  = "visible + inflight"
+    label       = "Total SQS Messages (Visible + In-Flight)"
+    return_data = true
+  }
+
+  metric_query {
+    id = "visible"
+    metric {
+      metric_name = "ApproximateNumberOfMessagesVisible"
+      namespace   = "AWS/SQS"
+      period      = 60
+      stat        = "Maximum"
+      dimensions  = { QueueName = var.sqs_queue_name }
+    }
+  }
+
+  metric_query {
+    id = "inflight"
+    metric {
+      metric_name = "ApproximateNumberOfMessagesNotVisible"
+      namespace   = "AWS/SQS"
+      period      = 60
+      stat        = "Maximum"
+      dimensions  = { QueueName = var.sqs_queue_name }
+    }
+  }
 }
 
 output "alb_dns_name" { value = aws_lb.this.dns_name }

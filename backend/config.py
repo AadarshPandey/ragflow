@@ -62,12 +62,12 @@ class Settings(BaseSettings):
 
     # --- PostgreSQL ---
     database_url: str = "postgresql+psycopg://rag:rag@localhost:5432/rag"
-    db_pool_size: int = 10
-    db_max_overflow: int = 20
+    db_pool_size: int = 5
+    db_max_overflow: int = 5
     db_echo: bool = False
 
     # --- AWS & S3 ---
-    aws_region: str = "us-east-1"
+    aws_region: str = "us-west-2"
     s3_bucket: str = "rag-platform-docs-dev"
     s3_endpoint_url: str | None = None
     s3_presigned_expire_s: int = 300
@@ -89,23 +89,26 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = 384
     sparse_model: str = "Qdrant/bm25"
-    reranker_model: str = "BAAI/bge-reranker-base"
+    reranker_model: str = "amazon.rerank-v1:0"
+    bedrock_rerank_region: str | None = None
+    rerank_timeout_s: int = Field(default=15, ge=3, le=120)
+    rerank_max_retries: int = Field(default=4, ge=0, le=10)
     embedding_device: str = "cpu"
     embedding_batch_size: int = Field(default=32, ge=1, le=256)
 
-    # --- LLM (Amazon Bedrock Converse API) ---
-    bedrock_model_id: str = "google.gemma-3-4b-it"
+    # --- LLM (Amazon Bedrock Converse API — Amazon Nova Micro US inference profile) ---
+    bedrock_model_id: str = "us.amazon.nova-micro-v1:0"
     bedrock_region: str | None = None
     llm_temperature: float = Field(default=0.1, ge=0.0, le=2.0)
     llm_top_p: float = Field(default=0.9, ge=0.0, le=1.0)
-    llm_max_tokens: int = Field(default=768, ge=64, le=8000)
+    llm_max_tokens: int = Field(default=768, ge=64, le=5000)
     llm_timeout_s: int = Field(default=60, ge=5, le=300)
     llm_max_retries: int = Field(default=2, ge=0, le=5)
 
     # --- RAG ---
-    retrieval_candidates: int = Field(default=30, ge=5, le=200)
-    retrieval_top_k: int = Field(default=6, ge=1, le=30)
-    score_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    retrieval_candidates: int = Field(default=50, ge=5, le=100)
+    retrieval_top_k: int = Field(default=5, ge=1, le=30)
+    score_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
     history_turns: int = Field(default=4, ge=0, le=20)
     context_token_budget: int = Field(default=2700, ge=500, le=6500)
     history_token_budget: int = Field(default=1000, ge=200, le=3000)
@@ -124,6 +127,7 @@ class Settings(BaseSettings):
         "s3_endpoint_url",
         "sqs_endpoint_url",
         "bedrock_region",
+        "bedrock_rerank_region",
         mode="before",
     )
     @classmethod
@@ -151,6 +155,10 @@ class Settings(BaseSettings):
     @property
     def effective_bedrock_region(self) -> str:
         return self.bedrock_region or self.aws_region
+
+    @property
+    def effective_bedrock_rerank_region(self) -> str:
+        return self.bedrock_rerank_region or self.effective_bedrock_region
 
     @property
     def max_upload_bytes(self) -> int:

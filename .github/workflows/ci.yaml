@@ -113,20 +113,34 @@ jobs:
     env:
       TF_IN_AUTOMATION: "true"
       TF_VAR_environment: ${{ vars.TF_VAR_ENVIRONMENT || 'demo' }}
-      TF_VAR_aws_region: us-east-1
+      TF_VAR_aws_region: us-west-2
       TF_VAR_budget_limit_usd: ${{ vars.TF_VAR_BUDGET_LIMIT_USD || '1.15' }}
-      TF_VAR_qdrant_shutdown_minutes: ${{ vars.TF_VAR_QDRANT_SHUTDOWN_MINUTES || '180' }}
+      TF_VAR_qdrant_url: ${{ vars.TF_VAR_QDRANT_URL || '' }}
+      TF_VAR_qdrant_api_key: ${{ secrets.TF_VAR_QDRANT_API_KEY }}
+      TF_VAR_qdrant_api_key_version: ${{ vars.TF_VAR_QDRANT_API_KEY_VERSION || '1' }}
       TF_VAR_alert_email: ${{ vars.TF_VAR_ALERT_EMAIL || '' }}
       TF_VAR_admin_email: ${{ vars.TF_VAR_ADMIN_EMAIL || 'admin@ragplatform.local' }}
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Verify Qdrant Cloud Configuration
+        run: |
+          if [[ ! "${TF_VAR_qdrant_url}" =~ ^https://.+ ]]; then
+            echo "::error::Missing or invalid GitHub Actions variable TF_VAR_QDRANT_URL (must start with https://)."
+            exit 1
+          fi
+          if [ -z "${TF_VAR_qdrant_api_key}" ]; then
+            echo "::error::Missing GitHub Actions secret TF_VAR_QDRANT_API_KEY."
+            exit 1
+          fi
+          echo "Qdrant Cloud endpoint configured: ${TF_VAR_qdrant_url}"
+
       - name: Configure AWS credentials via OIDC
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN || 'arn:aws:iam::070008302468:role/ragflow-github-terraform-deployer' }}
-          aws-region: us-east-1
+          aws-region: us-west-2
           role-session-name: github-actions-deploy
 
       - name: Setup Terraform

@@ -36,7 +36,7 @@ from ingestion.reaper import IngestionReaper
 from ingestion.worker import IngestionWorker, _ensure_qdrant_with_retry
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import ReceivedSQSMessage, SQSClient
-from rag.vector_store import QdrantVectorStore
+from rag.vector_store import RAGVectorStore
 from storage.s3_client import S3StorageClient
 
 
@@ -60,8 +60,8 @@ class _PermanentFailingParser:
 
 class _TrackingSQS:
     def __init__(self) -> None:
-        self.queue_url = "https://sqs.us-east-1.amazonaws.com/000/rag-ingestion.fifo"
-        self.dlq_url = "https://sqs.us-east-1.amazonaws.com/000/rag-ingestion-dlq.fifo"
+        self.queue_url = "https://sqs.us-west-2.amazonaws.com/000/rag-ingestion.fifo"
+        self.dlq_url = "https://sqs.us-west-2.amazonaws.com/000/rag-ingestion-dlq.fifo"
         self.sent: list[IngestionRequested] = []
         self.deleted: list[str] = []
         self.visibility_changes: list[tuple[str, int]] = []
@@ -117,9 +117,9 @@ async def test_worker_transient_backoff_exhaustion_permanent_and_cancel() -> Non
                 embedding_model=settings.embedding_model,
                 chunk_method=ChunkMethod.GENERAL,
                 chunk_max_tokens=448,
-                retrieval_candidates=30,
-                retrieval_top_k=6,
-                score_threshold=0.35,
+                retrieval_candidates=50,
+                retrieval_top_k=5,
+                score_threshold=0.05,
             )
             # Doc 1: transient S3 failures -> backoff 30s, 120s, then DLQ (vis=0)
             doc1_id = uuid.uuid4()
@@ -181,7 +181,6 @@ async def test_worker_transient_backoff_exhaustion_permanent_and_cancel() -> Non
             db=db,
             s3=_TransientFailingS3(),  # type: ignore[arg-type]
             sqs=sqs1,  # type: ignore[arg-type]
-            embedder=object(),  # type: ignore[arg-type]
             indexer=object(),
             parser=DoclingDocumentParser(enable_ocr=False, enable_table_structure=False),
             chunker=DocumentChunker(tokenizer=_FallbackWhitespaceTokenizer()),
@@ -227,7 +226,6 @@ async def test_worker_transient_backoff_exhaustion_permanent_and_cancel() -> Non
             db=db,
             s3=_OkS3(),  # type: ignore[arg-type]
             sqs=sqs2,  # type: ignore[arg-type]
-            embedder=object(),  # type: ignore[arg-type]
             indexer=object(),
             parser=_PermanentFailingParser(),  # type: ignore[arg-type]
             chunker=DocumentChunker(tokenizer=_FallbackWhitespaceTokenizer()),
@@ -294,7 +292,7 @@ async def test_reaper_recovers_stale_running_stuck_queued_and_deleting_docs() ->
         await db.dispose()
         pytest.skip("PostgreSQL container not running")
 
-    store = QdrantVectorStore(settings, client=QdrantClient(":memory:"))
+    store = RAGVectorStore(settings, client=QdrantClient(":memory:"))
     await store.ensure_collection()
 
     try:
@@ -311,9 +309,9 @@ async def test_reaper_recovers_stale_running_stuck_queued_and_deleting_docs() ->
                 embedding_model=settings.embedding_model,
                 chunk_method=ChunkMethod.GENERAL,
                 chunk_max_tokens=448,
-                retrieval_candidates=30,
-                retrieval_top_k=6,
-                score_threshold=0.35,
+                retrieval_candidates=50,
+                retrieval_top_k=5,
+                score_threshold=0.05,
             )
             # 1. Stale running job (heartbeat 10 min ago)
             doc_stale = await DocumentRepository(session).create(
@@ -419,9 +417,9 @@ async def test_reaper_cleanup_deleting_handles_s3_error_without_missing_greenlet
                 embedding_model=settings.embedding_model,
                 chunk_method=ChunkMethod.GENERAL,
                 chunk_max_tokens=448,
-                retrieval_candidates=30,
-                retrieval_top_k=6,
-                score_threshold=0.35,
+                retrieval_candidates=50,
+                retrieval_top_k=5,
+                score_threshold=0.05,
             )
             doc_del = await DocumentRepository(session).create(
                 doc_id=uuid.uuid4(),
@@ -461,8 +459,8 @@ async def test_admin_endpoints_rbac_stats_retry_and_dlq() -> None:
     settings = Settings(
         env="test",
         load_models_on_startup=False,
-        sqs_queue_url="https://sqs.us-east-1.amazonaws.com/000/rag-ingestion.fifo",
-        sqs_dlq_url="https://sqs.us-east-1.amazonaws.com/000/rag-ingestion-dlq.fifo",
+        sqs_queue_url="https://sqs.us-west-2.amazonaws.com/000/rag-ingestion.fifo",
+        sqs_dlq_url="https://sqs.us-west-2.amazonaws.com/000/rag-ingestion-dlq.fifo",
     )
     app = create_app(settings)
 
@@ -526,9 +524,9 @@ async def test_admin_endpoints_rbac_stats_retry_and_dlq() -> None:
                 embedding_model=settings.embedding_model,
                 chunk_method=ChunkMethod.GENERAL,
                 chunk_max_tokens=448,
-                retrieval_candidates=30,
-                retrieval_top_k=6,
-                score_threshold=0.35,
+                retrieval_candidates=50,
+                retrieval_top_k=5,
+                score_threshold=0.05,
             )
             doc = await DocumentRepository(session).create(
                 doc_id=uuid.uuid4(),

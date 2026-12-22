@@ -1,18 +1,20 @@
-"""Amazon Bedrock Converse / ConverseStream client and retry/timeout wrappers."""
+"""LangChain AWS ChatBedrockConverse factory, usage extraction, and retry/error helpers."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import threading
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
-from typing import Any, Protocol
+import uuid
+from typing import Any
 
-import boto3
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
+from langchain_aws import ChatBedrockConverse
+from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables.config import merge_configs
 
 from backend.config import Settings
 
@@ -36,73 +38,82 @@ class LLMUnavailableError(RuntimeError):
         self.retryable = retryable
 
 
-@dataclass(frozen=True, slots=True)
-class LLMResponse:
-    """Normalized non-streaming chat completion response."""
+class _TokenEmissionTracker(AsyncCallbackHandler):
+    """Tracks whether any non-empty token was emitted so retries never duplicate streamed output."""
 
-    content: str
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
+    def __init__(self) -> None:
+        self.emitted_tokens = False
 
-
-class LLMClientProtocol(Protocol):
-    """Minimal async interface implemented by BedrockClient and test fakes."""
-
-    async def acomplete(
+    async def on_llm_new_token(
         self,
-        messages: list[dict[str, str]],
+        token: str | list[str | dict[str, Any]],
         *,
-        timeout_s: float | None = None,
-    ) -> LLMResponse: ...
-
-    def astream(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        timeout_s: float | None = None,
-    ) -> AsyncIterator[str]: ...
-
-
-def format_converse_messages(
-    messages: list[dict[str, str]],
-) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-    """Convert OpenAI-style chat messages to Bedrock Converse system + alternating messages."""
-    system_blocks: list[dict[str, str]] = []
-    converse_messages: list[dict[str, Any]] = []
-
-    for msg in messages:
-        role = msg.get("role", "").strip().lower()
-        text = msg.get("content", "").strip()
-        if not text:
-            continue
-
-        if role == "system":
-            system_blocks.append({"text": text})
-            continue
-
-        if role not in {"user", "assistant"}:
-            role = "user"
-
-        # Bedrock Converse requires the conversation to start with a user turn.
-        if not converse_messages and role == "assistant":
-            continue
-
-        if converse_messages and converse_messages[-1]["role"] == role:
-            converse_messages[-1]["content"].append({"text": text})
-        else:
-            converse_messages.append({"role": role, "content": [{"text": text}]})
-
-    if not converse_messages:
-        raise ValueError("At least one non-empty user message is required for Bedrock Converse.")
-
-    return system_blocks, converse_messages
+        chunk: Any = None,
+        run_id: uuid.UUID,
+        parent_run_id: uuid.UUID | None = None,
+        tags: list[str] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        del chunk, run_id, parent_run_id, tags, kwargs
+        if token:
+            self.emitted_tokens = True
 
 
-def _bedrock_error_to_unavailable(exc: Exception, model_id: str) -> LLMUnavailableError:
+def extract_message_text(message: BaseMessage | AIMessageChunk) -> str:
+    """Safely extract plain text from a LangChain BaseMessage or AIMessageChunk."""
+    text = getattr(message, "text", None)
+    if isinstance(text, str):
+        return text
+    content = message.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "".join(parts)
+    return str(content)
+
+
+def extract_usage_tokens(
+    message: BaseMessage | AIMessageChunk | None,
+) -> tuple[int | None, int | None]:
+    """Read standardized LangChain usage_metadata (input_tokens, output_tokens)."""
+    if message is None:
+        return None, None
+    usage = getattr(message, "usage_metadata", None)
+    if not isinstance(usage, dict):
+        return None, None
+    prompt_tokens = usage.get("input_tokens")
+    completion_tokens = usage.get("output_tokens")
+    return (
+        int(prompt_tokens) if prompt_tokens is not None else None,
+        int(completion_tokens) if completion_tokens is not None else None,
+    )
+
+
+def _find_client_error(exc: Exception) -> ClientError | None:
     if isinstance(exc, ClientError):
-        err = exc.response.get("Error", {})
+        return exc
+    cause = exc.__cause__
+    if isinstance(cause, ClientError):
+        return cause
+    return None
+
+
+def bedrock_error_to_unavailable(exc: Exception, model_id: str) -> LLMUnavailableError:
+    """Translate botocore / ChatBedrockConverse failures into actionable LLMUnavailableError."""
+    if isinstance(exc, LLMUnavailableError):
+        return exc
+
+    client_err = _find_client_error(exc)
+    if client_err is not None:
+        err = client_err.response.get("Error", {})
         code = str(err.get("Code", "ClientError"))
-        detail = str(err.get("Message", exc))
+        detail = str(err.get("Message", client_err))
         retryable = code not in _NON_RETRYABLE_BEDROCK_CODES
         hint = ""
         if code == "ValidationException" and "operation not allowed" in detail.lower():
@@ -114,229 +125,95 @@ def _bedrock_error_to_unavailable(exc: Exception, model_id: str) -> LLMUnavailab
             f"Amazon Bedrock ({model_id}) request failed ({code}): {detail}{hint}",
             retryable=retryable,
         )
+
+    if isinstance(exc, BotoCoreError):
+        return LLMUnavailableError(
+            f"Amazon Bedrock ({model_id}) is currently unavailable: {exc}",
+            retryable=True,
+        )
+
     return LLMUnavailableError(
-        f"Amazon Bedrock ({model_id}) is currently unavailable: {exc}",
+        "The language model (Amazon Bedrock) is currently unavailable or throttled. "
+        "Please try again shortly.",
         retryable=True,
     )
 
 
-class BedrockClient:
-    """Async wrapper over boto3 bedrock-runtime Converse and ConverseStream APIs."""
-
-    def __init__(
-        self,
-        *,
-        model_id: str = "google.gemma-3-4b-it",
-        region_name: str = "us-east-1",
-        temperature: float = 0.1,
-        top_p: float = 0.9,
-        max_tokens: int = 768,
-        timeout_s: float = 60.0,
-        client: Any | None = None,
-    ) -> None:
-        self._model_id = model_id
-        self._temperature = temperature
-        self._top_p = top_p
-        self._max_tokens = max_tokens
-
-        if client is not None:
-            self._client = client
-        else:
-            self._client = boto3.client(
-                "bedrock-runtime",
-                region_name=region_name,
-                config=BotoConfig(
-                    connect_timeout=min(timeout_s, 15.0),
-                    read_timeout=timeout_s,
-                    retries={"max_attempts": 1, "mode": "standard"},
-                ),
-            )
-
-    def _build_request(self, messages: list[dict[str, str]]) -> dict[str, Any]:
-        system_blocks, converse_messages = format_converse_messages(messages)
-        kwargs: dict[str, Any] = {
-            "modelId": self._model_id,
-            "messages": converse_messages,
-            "inferenceConfig": {
-                "maxTokens": self._max_tokens,
-                "temperature": self._temperature,
-                "topP": self._top_p,
-            },
-        }
-        if system_blocks:
-            kwargs["system"] = system_blocks
-        return kwargs
-
-    async def acomplete(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        timeout_s: float | None = None,
-    ) -> LLMResponse:
-        """Request a single non-streaming completion from Amazon Bedrock Converse."""
-        del timeout_s  # enforced by asyncio.wait_for and botocore read_timeout
-        kwargs = self._build_request(messages)
-
-        def _call() -> dict[str, Any]:
-            return dict(self._client.converse(**kwargs))
-
-        try:
-            resp = await asyncio.to_thread(_call)
-        except (ClientError, BotoCoreError) as exc:
-            raise _bedrock_error_to_unavailable(exc, self._model_id) from exc
-
-        output_blocks = resp.get("output", {}).get("message", {}).get("content", [])
-        content = "".join(
-            str(block["text"])
-            for block in output_blocks
-            if isinstance(block, dict) and "text" in block
-        )
-        usage = resp.get("usage") or {}
-        prompt_tokens = usage.get("inputTokens")
-        completion_tokens = usage.get("outputTokens")
-        return LLMResponse(
-            content=content,
-            prompt_tokens=int(prompt_tokens) if prompt_tokens is not None else None,
-            completion_tokens=int(completion_tokens) if completion_tokens is not None else None,
-        )
-
-    async def astream(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        timeout_s: float | None = None,
-    ) -> AsyncIterator[str]:
-        """Stream text deltas from Bedrock ConverseStream via a worker thread and asyncio.Queue."""
-        del timeout_s  # enforced by asyncio.timeout in stream_llm_tokens and botocore read_timeout
-        kwargs = self._build_request(messages)
-        loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        stop_event = threading.Event()
-
-        def _worker() -> None:
-            stream_obj: Any = None
-            try:
-                resp = self._client.converse_stream(**kwargs)
-                stream_obj = resp.get("stream")
-                if stream_obj is not None:
-                    for event in stream_obj:
-                        if stop_event.is_set():
-                            break
-                        delta = event.get("contentBlockDelta", {}).get("delta", {}).get("text")
-                        if isinstance(delta, str) and delta:
-                            loop.call_soon_threadsafe(queue.put_nowait, ("token", delta))
-                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
-            except (ClientError, BotoCoreError) as exc:
-                loop.call_soon_threadsafe(
-                    queue.put_nowait,
-                    ("error", _bedrock_error_to_unavailable(exc, self._model_id)),
-                )
-            except Exception as exc:
-                loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
-            finally:
-                close_fn = getattr(stream_obj, "close", None)
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        close_fn()
-
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
-        try:
-            while True:
-                kind, value = await queue.get()
-                if kind == "token":
-                    yield str(value)
-                elif kind == "done":
-                    break
-                elif kind == "error":
-                    raise value
-        finally:
-            stop_event.set()
-
-    async def aclose(self) -> None:
-        """No-op close hook for FastAPI lifespan compatibility with boto3 clients."""
-        return None
+def build_bedrock_llm(
+    settings: Settings,
+    *,
+    client: Any | None = None,
+) -> ChatBedrockConverse:
+    """Build a LangChain ChatBedrockConverse instance configured from Settings."""
+    timeout_s = float(settings.llm_timeout_s)
+    kwargs: dict[str, Any] = {
+        "model_id": settings.bedrock_model_id,
+        "region_name": settings.effective_bedrock_region,
+        "temperature": settings.llm_temperature,
+        "top_p": settings.llm_top_p,
+        "max_tokens": settings.llm_max_tokens,
+        # us.amazon.nova-micro-v1:0 supports ConverseStream natively; keep False for overrides.
+        "disable_streaming": False,
+        "config": BotoConfig(
+            connect_timeout=min(timeout_s, 15.0),
+            read_timeout=timeout_s,
+            retries={"max_attempts": 1, "mode": "standard"},
+        ),
+    }
+    if client is not None:
+        kwargs["client"] = client
+    return ChatBedrockConverse(**kwargs)
 
 
-def build_bedrock_client(settings: Settings) -> BedrockClient:
-    """Create a BedrockClient configured from Settings."""
-    return BedrockClient(
-        model_id=settings.bedrock_model_id,
-        region_name=settings.effective_bedrock_region,
-        temperature=settings.llm_temperature,
-        top_p=settings.llm_top_p,
-        max_tokens=settings.llm_max_tokens,
-        timeout_s=float(settings.llm_timeout_s),
-    )
+def _merge_tracker_config(
+    config: RunnableConfig | None,
+    tracker: _TokenEmissionTracker,
+) -> RunnableConfig:
+    return merge_configs(config, RunnableConfig(callbacks=[tracker]))
 
 
-async def invoke_llm_with_retry(
-    llm: LLMClientProtocol,
-    messages: list[dict[str, str]],
+async def invoke_chat_model_with_retry(
+    llm: BaseChatModel,
+    prompt_input: Any,
     *,
     max_attempts: int = 3,
     timeout_s: float = 60.0,
+    config: RunnableConfig | None = None,
 ) -> tuple[str, int | None, int | None]:
-    """Invoke Amazon Bedrock LLM with bounded exponential backoff on transient failures."""
-    last_exc: Exception | None = None
+    """Invoke a LangChain BaseChatModel with bounded exponential backoff on transient failures.
+
+    Forwarding ``config`` lets LangGraph's ``stream_mode="messages"`` intercept streaming tokens
+    natively. Retries stop immediately if any token has already been emitted to the stream.
+    """
+    model_id = str(getattr(llm, "model_id", None) or getattr(llm, "model", None) or "bedrock")
+    last_err: LLMUnavailableError | None = None
+
     for attempt in range(1, max_attempts + 1):
+        tracker = _TokenEmissionTracker()
+        call_config = _merge_tracker_config(config, tracker)
         try:
             response = await asyncio.wait_for(
-                llm.acomplete(messages, timeout_s=timeout_s),
+                llm.ainvoke(prompt_input, config=call_config),
                 timeout=timeout_s,
             )
-            return response.content.strip(), response.prompt_tokens, response.completion_tokens
-        except LLMUnavailableError as exc:
-            last_exc = exc
-            if not exc.retryable:
-                raise
-            if attempt < max_attempts:
-                backoff = min(1.0 * (2 ** (attempt - 1)), 6.0)
-                logger.warning(
-                    "Amazon Bedrock call failed (attempt %d/%d): %s; retrying in %.1fs",
-                    attempt,
-                    max_attempts,
-                    exc,
-                    backoff,
-                )
-                await asyncio.sleep(backoff)
+            text = extract_message_text(response).strip()
+            prompt_tokens, completion_tokens = extract_usage_tokens(response)
+            return text, prompt_tokens, completion_tokens
         except Exception as exc:
-            last_exc = exc
+            translated = bedrock_error_to_unavailable(exc, model_id)
+            last_err = translated
+            if not translated.retryable or tracker.emitted_tokens:
+                raise translated from exc
             if attempt < max_attempts:
                 backoff = min(1.0 * (2 ** (attempt - 1)), 6.0)
                 logger.warning(
                     "Amazon Bedrock call failed (attempt %d/%d): %s; retrying in %.1fs",
                     attempt,
                     max_attempts,
-                    exc,
+                    translated,
                     backoff,
                 )
                 await asyncio.sleep(backoff)
 
-    if isinstance(last_exc, LLMUnavailableError):
-        raise last_exc
-    raise LLMUnavailableError(
-        "The language model (Amazon Bedrock) is currently unavailable or throttled. "
-        "Please try again shortly."
-    ) from last_exc
-
-
-async def stream_llm_tokens(
-    llm: LLMClientProtocol,
-    messages: list[dict[str, str]],
-    *,
-    timeout_s: float = 90.0,
-) -> AsyncIterator[str]:
-    """Stream text tokens from the LLM, raising LLMUnavailableError on transport failures."""
-    try:
-        async with asyncio.timeout(timeout_s):
-            async for token in llm.astream(messages, timeout_s=timeout_s):
-                if token:
-                    yield token
-    except LLMUnavailableError:
-        raise
-    except Exception as exc:
-        raise LLMUnavailableError(
-            "The language model (Amazon Bedrock) is currently unavailable or throttled. "
-            "Please try again shortly."
-        ) from exc
+    assert last_err is not None
+    raise last_err

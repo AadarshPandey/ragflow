@@ -20,10 +20,10 @@ with st.expander("Create New Knowledge Base", expanded=False), st.form("create_k
     chunk_max_tokens = col2.number_input(
         "Max Tokens / Chunk", min_value=64, max_value=512, value=448
     )
-    retrieval_candidates = col3.number_input("RRF Candidates", min_value=5, max_value=200, value=30)
+    retrieval_candidates = col3.number_input("RRF Candidates", min_value=5, max_value=100, value=50)
     col4, col5 = st.columns(2)
-    retrieval_top_k = col4.number_input("Final Top-K", min_value=1, max_value=30, value=6)
-    score_threshold = col5.slider("Reranker Threshold", 0.0, 1.0, 0.35, 0.05)
+    retrieval_top_k = col4.number_input("Final Top-K", min_value=1, max_value=30, value=5)
+    score_threshold = col5.slider("Reranker Threshold", 0.0, 1.0, 0.05, 0.01)
 
     if st.form_submit_button("Create Knowledge Base", type="primary"):
         try:
@@ -58,7 +58,9 @@ else:
                 c1.caption(kb["description"])
             c1.caption(
                 f"Model: `{kb['embedding_model']}` | Chunking: `{kb['chunk_method']}` "
-                f"({kb['chunk_max_tokens']} tok)"
+                f"({kb['chunk_max_tokens']} tok) | "
+                f"Retrieval: `{kb['retrieval_candidates']}` -> Top-`{kb['retrieval_top_k']}` "
+                f"(threshold >= `{kb['score_threshold']:.2f}`)"
             )
             c2.metric("Documents", kb["document_count"])
             c3.metric("Chunks", kb["chunk_count"])
@@ -68,3 +70,45 @@ else:
                     st.rerun()
                 except APIError as exc:
                     st.error(exc.message)
+
+            with (
+                st.expander("Edit Retrieval Settings", expanded=False),
+                st.form(f"edit_kb_form_{kb['id']}"),
+            ):
+                ec1, ec2, ec3 = st.columns(3)
+                edit_candidates = ec1.number_input(
+                    "RRF Candidates",
+                    min_value=5,
+                    max_value=100,
+                    value=min(max(int(kb["retrieval_candidates"]), 5), 100),
+                    key=f"edit_cand_{kb['id']}",
+                )
+                edit_top_k = ec2.number_input(
+                    "Final Top-K",
+                    min_value=1,
+                    max_value=30,
+                    value=min(max(int(kb["retrieval_top_k"]), 1), 30),
+                    key=f"edit_topk_{kb['id']}",
+                )
+                edit_threshold = ec3.slider(
+                    "Reranker Threshold",
+                    0.0,
+                    1.0,
+                    float(kb["score_threshold"]),
+                    0.01,
+                    key=f"edit_thresh_{kb['id']}",
+                )
+                if st.form_submit_button("Save Retrieval Settings", type="primary"):
+                    try:
+                        client.update_kb(
+                            kb["id"],
+                            {
+                                "retrieval_candidates": int(edit_candidates),
+                                "retrieval_top_k": int(edit_top_k),
+                                "score_threshold": float(edit_threshold),
+                            },
+                        )
+                        st.success(f"Updated retrieval settings for **{kb['name']}**.")
+                        st.rerun()
+                    except APIError as exc:
+                        st.error(exc.message)

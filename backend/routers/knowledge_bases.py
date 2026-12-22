@@ -29,7 +29,8 @@ from backend.schemas.kb import (
 )
 from backend.services.kb_service import KnowledgeBaseService
 from database.models import User
-from rag.retriever import HybridRetriever
+from rag.reranker import RerankerUnavailableError
+from rag.retriever import HybridRerankRetriever
 from storage.s3_client import S3StorageClient
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
@@ -110,7 +111,7 @@ async def retrieval_test(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_app_settings),
-    retriever: HybridRetriever | None = Depends(get_retriever),
+    retriever: HybridRerankRetriever | None = Depends(get_retriever),
 ) -> RetrievalTestResponse:
     service = KnowledgeBaseService(session, settings)
     kb = await service.get_for_user(user, kb_id)
@@ -121,16 +122,23 @@ async def retrieval_test(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
-    result = await retriever.retrieve_and_rerank(
-        query=payload.query,
-        kb_ids=[kb.id],
-        candidate_k=payload.retrieval_candidates or kb.retrieval_candidates,
-        top_k=payload.top_k or kb.retrieval_top_k,
-        score_threshold=(
-            kb.score_threshold if payload.score_threshold is None else payload.score_threshold
-        ),
-        metadata_filter=payload.metadata_filter,
-    )
+    try:
+        result = await retriever.retrieve_and_rerank(
+            query=payload.query,
+            kb_ids=[kb.id],
+            candidate_k=payload.retrieval_candidates or kb.retrieval_candidates,
+            top_k=payload.top_k or kb.retrieval_top_k,
+            score_threshold=(
+                kb.score_threshold if payload.score_threshold is None else payload.score_threshold
+            ),
+            metadata_filter=payload.metadata_filter,
+        )
+    except RerankerUnavailableError as exc:
+        raise AppError(
+            code="RERANKER_UNAVAILABLE",
+            message=str(exc),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from exc
     return RetrievalTestResponse(
         query=result.query,
         mode=result.mode,

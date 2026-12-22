@@ -15,7 +15,8 @@ st.set_page_config(page_title="Chat & Retrieval Test | RAG Platform", layout="wi
 
 _CHAT_STAGES: tuple[tuple[str, str], ...] = (
     ("query_rewrite", "Analyze Query"),
-    ("retrieval", "Hybrid Search & Rerank"),
+    ("retrieval", "Hybrid Search"),
+    ("rerank", "Bedrock Rerank"),
     ("generation", "Generate Answer"),
 )
 
@@ -328,22 +329,25 @@ with tab_chat:
                         st.error(f"{exc.code}: {exc.message}")
 
 # ==============================================================================
-# Tab 2: Hybrid Retrieval + CrossEncoder Rerank Testing
+# Tab 2: Hybrid Retrieval + Amazon Rerank 1.0 Testing
 # ==============================================================================
 with tab_retrieval:
-    st.subheader("Debug Hybrid Recall (Dense BGE + BM25 RRF + bge-reranker-base)")
+    st.subheader("Debug Hybrid Recall (Dense BGE + BM25 RRF + Amazon Rerank 1.0)")
     rt_kb_name = st.selectbox("Target Knowledge Base", list(kb_by_name.keys()), key="rt_kb")
     rt_kb = kb_by_name[rt_kb_name]
 
     c1, c2, c3 = st.columns(3)
     cand_k = c1.number_input(
-        "RRF Candidates", min_value=5, max_value=200, value=rt_kb["retrieval_candidates"]
+        "RRF Candidates",
+        min_value=5,
+        max_value=100,
+        value=min(max(int(rt_kb["retrieval_candidates"]), 5), 100),
     )
     top_k = c2.number_input(
         "Top-K After Rerank", min_value=1, max_value=30, value=rt_kb["retrieval_top_k"]
     )
     threshold = c3.slider(
-        "Reranker Sigmoid Threshold", 0.0, 1.0, float(rt_kb["score_threshold"]), 0.05
+        "Reranker Relevance Threshold", 0.0, 1.0, float(rt_kb["score_threshold"]), 0.01
     )
 
     rt_query = st.text_input(
@@ -353,8 +357,8 @@ with tab_retrieval:
         rt_status = st.empty()
         rt_status.markdown(
             _render_thinking_html(
-                "Running hybrid dense + BM25 search and bge-reranker-base scoring...",
-                active_stage="retrieval",
+                "Running hybrid dense + BM25 search and Amazon Rerank 1.0 scoring...",
+                active_stage="rerank",
             ),
             unsafe_allow_html=True,
         )

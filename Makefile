@@ -11,7 +11,7 @@ help:
 	@echo "  make test         - Run unit & API test suite"
 	@echo "  make test-cov     - Run test suite with >= 70% coverage enforcement"
 	@echo "  make eval         - Run fast offline synthetic retrieval smoke test (CI)"
-	@echo "  make eval-live    - Run live BGE-small + BM25 + bge-reranker-base retrieval eval"
+	@echo "  make eval-live    - Run live BGE-small + BM25 + Amazon Rerank 1.0 retrieval eval"
 	@echo "  make migrate      - Run Alembic migrations to head"
 	@echo "  make up           - Build and start full local Docker Compose stack"
 	@echo "  make down         - Stop local Docker Compose stack"

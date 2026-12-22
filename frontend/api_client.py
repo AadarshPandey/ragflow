@@ -132,6 +132,9 @@ class APIClient:
     def create_kb(self, payload: dict[str, Any]) -> dict[str, Any]:
         return dict(self.post("/knowledge-bases", payload))
 
+    def update_kb(self, kb_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return dict(self.patch(f"/knowledge-bases/{kb_id}", payload))
+
     def delete_kb(self, kb_id: str) -> None:
         self.delete(f"/knowledge-bases/{kb_id}")
 

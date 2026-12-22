@@ -136,9 +136,9 @@ class KnowledgeBase(Base):
         nullable=False,
     )
     chunk_max_tokens: Mapped[int] = mapped_column(Integer, default=448, nullable=False)
-    retrieval_candidates: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
-    retrieval_top_k: Mapped[int] = mapped_column(Integer, default=6, nullable=False)
-    score_threshold: Mapped[float] = mapped_column(Float, default=0.35, nullable=False)
+    retrieval_candidates: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
+    retrieval_top_k: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    score_threshold: Mapped[float] = mapped_column(Float, default=0.05, nullable=False)
     document_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(

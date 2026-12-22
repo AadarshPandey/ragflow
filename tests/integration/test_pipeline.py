@@ -14,16 +14,16 @@ from database.connection import DatabaseManager
 from ingestion.chunker import DocumentChunker
 from ingestion.document_parser import DoclingDocumentParser
 from ingestion.indexer import DocumentIndexer
-from rag.embeddings import HybridEmbeddingProvider
-from rag.reranker import CrossEncoderReranker
-from rag.retriever import HybridRetriever
-from rag.vector_store import QdrantVectorStore
+from rag.embeddings import build_embeddings
+from rag.reranker import BedrockDocumentReranker
+from rag.retriever import HybridRerankRetriever
+from rag.vector_store import RAGVectorStore
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_live_qdrant_and_postgres_hybrid_rerank_pipeline() -> None:
-    """Runs real Docling + BGE-small + BM25 + bge-reranker-base against live Qdrant & Postgres."""
+    """Runs real Docling + LangChain BGE/BM25/Qdrant + BedrockRerank on live Qdrant & Postgres."""
     if not os.getenv("RUN_LIVE_INTEGRATION"):
         pytest.skip("Set RUN_LIVE_INTEGRATION=1 with live Qdrant/Postgres to run.")
 
@@ -31,16 +31,18 @@ async def test_live_qdrant_and_postgres_hybrid_rerank_pipeline() -> None:
     db = DatabaseManager(settings)
     assert await db.check_connection() is True
 
-    store = QdrantVectorStore(settings, client=QdrantClient(url=settings.qdrant_url))
+    embeddings = build_embeddings(settings)
+    store = RAGVectorStore(
+        settings,
+        embeddings=embeddings,
+        client=QdrantClient(url=settings.qdrant_url),
+    )
     await store.ensure_collection()
 
     parser = DoclingDocumentParser(enable_ocr=False, enable_table_structure=True)
     parsed = parser.parse_file(Path("tests/fixtures/architecture.docx"))
     chunker = DocumentChunker(embedding_model=settings.embedding_model, max_tokens=448)
     chunks = chunker.chunk_document(parsed.docling_doc)
-
-    embeddings = HybridEmbeddingProvider.from_settings(settings)
-    dense_vecs, sparse_vecs = embeddings.embed_documents([c.text for c in chunks])
 
     kb_id = uuid.uuid4()
     doc_id = uuid.uuid4()
@@ -52,17 +54,15 @@ async def test_live_qdrant_and_postgres_hybrid_rerank_pipeline() -> None:
         is_enabled=True,
         doc_metadata={"suite": "integration"},
         chunks=chunks,
-        dense_vectors=dense_vecs,
-        sparse_vectors=sparse_vecs,
     )
 
-    reranker = CrossEncoderReranker.from_settings(settings)
-    retriever = HybridRetriever(store, embeddings, reranker)
+    reranker = BedrockDocumentReranker.from_settings(settings)
+    retriever = HybridRerankRetriever(vector_store=store, reranker=reranker)
     res = await retriever.retrieve_and_rerank(
         query="How are runtime metrics and retrieval eval reports recorded?",
         kb_ids=[kb_id],
-        candidate_k=10,
-        top_k=3,
+        candidate_k=50,
+        top_k=5,
         score_threshold=0.2,
     )
     assert len(res.chunks) >= 1

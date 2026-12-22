@@ -56,6 +56,8 @@ async def health_ready(request: Request) -> JSONResponse:
         "status": "configured" if bedrock_configured else "unconfigured",
         "model_id": settings.bedrock_model_id,
         "region": settings.effective_bedrock_region,
+        "rerank_model_id": settings.reranker_model,
+        "rerank_region": settings.effective_bedrock_rerank_region,
         "required": False,
     }
 

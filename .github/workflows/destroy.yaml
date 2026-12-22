@@ -24,9 +24,8 @@ jobs:
     env:
       TF_IN_AUTOMATION: "true"
       TF_VAR_environment: ${{ vars.TF_VAR_ENVIRONMENT || 'demo' }}
-      TF_VAR_aws_region: us-east-1
+      TF_VAR_aws_region: us-west-2
       TF_VAR_budget_limit_usd: ${{ vars.TF_VAR_BUDGET_LIMIT_USD || '1.15' }}
-      TF_VAR_qdrant_shutdown_minutes: ${{ vars.TF_VAR_QDRANT_SHUTDOWN_MINUTES || '180' }}
       TF_VAR_alert_email: ${{ vars.TF_VAR_ALERT_EMAIL || '' }}
       TF_VAR_admin_email: ${{ vars.TF_VAR_ADMIN_EMAIL || 'admin@ragplatform.local' }}
 
@@ -51,7 +50,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN || 'arn:aws:iam::070008302468:role/ragflow-github-terraform-deployer' }}
-          aws-region: us-east-1
+          aws-region: us-west-2
           role-session-name: github-actions-destroy
 
       - name: Setup Terraform
@@ -72,7 +71,7 @@ jobs:
         run: |
           {
             echo "### AWS Stack Destroyed"
-            echo "- All Terraform-managed AWS resources (VPC, RDS, Qdrant EC2, ECS, ALB, ECR, S3 docs bucket, SQS, Secrets Manager, CloudWatch, Budgets) have been destroyed."
-            echo "- The remote Terraform state S3 bucket is intentionally preserved."
+            echo "- All Terraform-managed AWS resources (VPC, RDS, ECS, ALB, ECR, S3 docs bucket, SQS, Secrets Manager, CloudWatch, Budgets) have been destroyed."
+            echo "- The remote Terraform state S3 bucket and external Qdrant Cloud Free Cluster are intentionally preserved (\$0 idle)."
             echo "- Tip: Set repo variable \`ENABLE_AWS_DEPLOY=false\` (or remove it) so future pushes to \`main\` skip automatic redeployment."
           } >> "$GITHUB_STEP_SUMMARY"

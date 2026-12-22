@@ -41,19 +41,13 @@ resource "aws_s3_bucket_lifecycle_configuration" "docs" {
   bucket = aws_s3_bucket.docs.id
 
   rule {
-    id     = "cleanup-qdrant-snapshots-and-incomplete"
+    id     = "abort-incomplete-multipart-uploads"
     status = "Enabled"
+
+    filter {}
 
     abort_incomplete_multipart_upload {
       days_after_initiation = 3
-    }
-
-    filter {
-      prefix = "qdrant-snapshots/"
-    }
-
-    expiration {
-      days = 14
     }
   }
 }

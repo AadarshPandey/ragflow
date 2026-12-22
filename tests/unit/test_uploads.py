@@ -96,7 +96,7 @@ class _FakeSQSBoto:
     def get_queue_attributes(self, **_kwargs: Any) -> dict[str, Any]:
         return {
             "Attributes": {
-                "QueueArn": "arn:aws:sqs:us-east-1:000000000000:rag-ingestion.fifo",
+                "QueueArn": "arn:aws:sqs:us-west-2:000000000000:rag-ingestion.fifo",
                 "ApproximateNumberOfMessages": str(len(self.sent)),
                 "ApproximateNumberOfMessagesNotVisible": "0",
                 "ApproximateNumberOfMessagesDelayed": "0",
@@ -156,8 +156,8 @@ async def test_sqs_client_send_sets_fifo_group_and_dedup_ids() -> None:
     fake_boto = _FakeSQSBoto()
     settings = Settings(
         env="test",
-        sqs_queue_url="https://sqs.us-east-1.amazonaws.com/123/rag-ingestion.fifo",
-        sqs_dlq_url="https://sqs.us-east-1.amazonaws.com/123/rag-ingestion-dlq.fifo",
+        sqs_queue_url="https://sqs.us-west-2.amazonaws.com/123/rag-ingestion.fifo",
+        sqs_dlq_url="https://sqs.us-west-2.amazonaws.com/123/rag-ingestion-dlq.fifo",
     )
     sqs = SQSClient(settings, client=fake_boto)
     msg = IngestionRequested(
@@ -222,7 +222,7 @@ async def test_auth_kb_and_document_upload_api_flow() -> None:
     settings = Settings(
         env="test",
         load_models_on_startup=False,
-        sqs_queue_url="https://sqs.us-east-1.amazonaws.com/000/rag-ingestion.fifo",
+        sqs_queue_url="https://sqs.us-west-2.amazonaws.com/000/rag-ingestion.fifo",
     )
     app = create_app(settings)
     fake_s3 = _FakeS3Boto()
@@ -265,7 +265,14 @@ async def test_auth_kb_and_document_upload_api_flow() -> None:
             assert me.status_code == 200
             assert me.json()["email"] == "alice@test.io"
 
-            # 2. Create KB
+            # 2. Create KB (and verify Bedrock Rerank 100-candidate cap)
+            too_many = await client.post(
+                "/api/v1/knowledge-bases",
+                headers=headers_a,
+                json={"name": "Too Many Candidates", "retrieval_candidates": 101},
+            )
+            assert too_many.status_code == 422
+
             kb_resp = await client.post(
                 "/api/v1/knowledge-bases",
                 headers=headers_a,
@@ -273,6 +280,35 @@ async def test_auth_kb_and_document_upload_api_flow() -> None:
             )
             assert kb_resp.status_code == 201
             kb_id = kb_resp.json()["id"]
+
+            # Owner can update retrieval settings within bounds (5..100)
+            patch_ok = await client.patch(
+                f"/api/v1/knowledge-bases/{kb_id}",
+                headers=headers_a,
+                json={
+                    "retrieval_candidates": 80,
+                    "retrieval_top_k": 7,
+                    "score_threshold": 0.25,
+                },
+            )
+            assert patch_ok.status_code == 200
+            assert patch_ok.json()["retrieval_candidates"] == 80
+            assert patch_ok.json()["retrieval_top_k"] == 7
+            assert patch_ok.json()["score_threshold"] == 0.25
+
+            patch_too_many = await client.patch(
+                f"/api/v1/knowledge-bases/{kb_id}",
+                headers=headers_a,
+                json={"retrieval_candidates": 101},
+            )
+            assert patch_too_many.status_code == 422
+
+            rt_too_many = await client.post(
+                f"/api/v1/knowledge-bases/{kb_id}/retrieval-test",
+                headers=headers_a,
+                json={"query": "hybrid retrieval", "retrieval_candidates": 101},
+            )
+            assert rt_too_many.status_code == 422
 
             # 3. Ownership isolation: User B cannot view User A's KB
             await client.post(
@@ -324,7 +360,67 @@ async def test_auth_kb_and_document_upload_api_flow() -> None:
             assert dl.status_code == 307
             assert "https://s3.fake.local/" in dl.headers["location"]
 
-            # 7. Job history & delete consistency flow
+            # 7. Cross-user IDOR isolation on KB & document operations (User B -> 404)
+            headers_b = {"Authorization": f"Bearer {token_b}"}
+            assert (
+                await client.post(
+                    f"/api/v1/knowledge-bases/{kb_id}/documents",
+                    headers=headers_b,
+                    files=[("files", ("sneaky.md", b"intrusion", "text/markdown"))],
+                )
+            ).status_code == 404
+            assert (
+                await client.get(f"/api/v1/knowledge-bases/{kb_id}/documents", headers=headers_b)
+            ).status_code == 404
+            assert (
+                await client.get(f"/api/v1/documents/{doc_id}", headers=headers_b)
+            ).status_code == 404
+            assert (
+                await client.get(
+                    f"/api/v1/documents/{doc_id}/download",
+                    headers=headers_b,
+                    follow_redirects=False,
+                )
+            ).status_code == 404
+            assert (
+                await client.get(f"/api/v1/documents/{doc_id}/jobs", headers=headers_b)
+            ).status_code == 404
+            assert (
+                await client.patch(
+                    f"/api/v1/documents/{doc_id}",
+                    headers=headers_b,
+                    json={"is_enabled": False},
+                )
+            ).status_code == 404
+            assert (
+                await client.post(f"/api/v1/documents/{doc_id}/reparse", headers=headers_b)
+            ).status_code == 404
+            assert (
+                await client.delete(f"/api/v1/documents/{doc_id}", headers=headers_b)
+            ).status_code == 404
+            assert (
+                await client.patch(
+                    f"/api/v1/knowledge-bases/{kb_id}",
+                    headers=headers_b,
+                    json={
+                        "retrieval_candidates": 10,
+                        "retrieval_top_k": 1,
+                        "score_threshold": 0.9,
+                    },
+                )
+            ).status_code == 404
+            assert (
+                await client.delete(f"/api/v1/knowledge-bases/{kb_id}", headers=headers_b)
+            ).status_code == 404
+
+            # Verify User A's KB retrieval settings were untouched by User B's failed PATCH
+            kb_check = await client.get(f"/api/v1/knowledge-bases/{kb_id}", headers=headers_a)
+            assert kb_check.status_code == 200
+            assert kb_check.json()["retrieval_candidates"] == 80
+            assert kb_check.json()["retrieval_top_k"] == 7
+            assert kb_check.json()["score_threshold"] == 0.25
+
+            # 8. Job history & delete consistency flow (User A)
             jobs = await client.get(f"/api/v1/documents/{doc_id}/jobs", headers=headers_a)
             assert jobs.status_code == 200
             assert len(jobs.json()) == 1
@@ -388,7 +484,7 @@ async def test_reupload_same_file_allowed_while_previous_delete_is_deferred() ->
     settings = Settings(
         env="test",
         load_models_on_startup=False,
-        sqs_queue_url="https://sqs.us-east-1.amazonaws.com/000/rag-ingestion.fifo",
+        sqs_queue_url="https://sqs.us-west-2.amazonaws.com/000/rag-ingestion.fifo",
     )
     app = create_app(settings)
     fake_s3 = _FakeS3Boto()

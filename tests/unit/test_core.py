@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 import pytest
+from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from backend.config import Settings
@@ -54,18 +55,29 @@ def test_settings_defaults_and_empty_str_normalization() -> None:
         s3_endpoint_url="",
         sqs_endpoint_url=" ",
         bedrock_region="  ",
+        bedrock_rerank_region=" ",
         max_upload_mb=25,
     )
     assert cfg.qdrant_api_key is None
     assert cfg.s3_endpoint_url is None
     assert cfg.sqs_endpoint_url is None
     assert cfg.bedrock_region is None
+    assert cfg.bedrock_rerank_region is None
     assert cfg.effective_bedrock_region == cfg.aws_region
-    assert cfg.bedrock_model_id == "google.gemma-3-4b-it"
+    assert cfg.effective_bedrock_rerank_region == cfg.effective_bedrock_region
+    assert cfg.bedrock_model_id == "us.amazon.nova-micro-v1:0"
     assert cfg.max_upload_bytes == 25 * 1024 * 1024
     assert cfg.embedding_model == "BAAI/bge-small-en-v1.5"
     assert cfg.sparse_model == "Qdrant/bm25"
-    assert cfg.reranker_model == "BAAI/bge-reranker-base"
+    assert cfg.reranker_model == "amazon.rerank-v1:0"
+    assert cfg.retrieval_candidates == 50
+    assert cfg.retrieval_top_k == 5
+    assert cfg.score_threshold == 0.05
+    assert cfg.db_pool_size == 5
+    assert cfg.db_max_overflow == 5
+
+    with pytest.raises(ValueError, match="less than or equal to 100"):
+        Settings(_env_file=None, retrieval_candidates=101)
 
 
 def test_worker_settings_loads_in_aws_without_api_auth_secrets() -> None:
@@ -215,7 +227,9 @@ async def test_health_live_and_ready_endpoints() -> None:
         assert ready.json()["status"] == "ready"
         assert ready.json()["checks"]["postgres"]["status"] == "ok"
         assert ready.json()["checks"]["bedrock"]["status"] == "configured"
-        assert ready.json()["checks"]["bedrock"]["model_id"] == "google.gemma-3-4b-it"
+        assert ready.json()["checks"]["bedrock"]["model_id"] == "us.amazon.nova-micro-v1:0"
+        assert ready.json()["checks"]["bedrock"]["rerank_model_id"] == "amazon.rerank-v1:0"
+        assert ready.json()["checks"]["bedrock"]["rerank_region"] == "us-west-2"
 
         app.state.db = _UnhealthyDB()
         degraded = await client.get("/api/v1/health/ready")
@@ -238,8 +252,6 @@ async def test_health_live_and_ready_endpoints() -> None:
 
 @pytest.mark.asyncio
 async def test_rate_limit_middleware_enforces_auth_limit_behind_alb() -> None:
-    from fastapi import FastAPI
-
     from backend.middleware import RateLimitMiddleware
 
     mini = FastAPI()
@@ -263,3 +275,101 @@ async def test_rate_limit_middleware_enforces_auth_limit_behind_alb() -> None:
         assert limited.status_code == 429
         assert limited.json()["error"]["code"] == "RATE_LIMITED"
         assert "Retry-After" in limited.headers
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_middleware_isolates_users_behind_streamlit_proxy() -> None:
+    """Users sharing one Streamlit container IP must not exhaust each other's buckets."""
+    import jwt
+
+    from backend.middleware import RateLimitMiddleware
+
+    secret = "test-jwt-secret-key-for-rate-limit-32bytes!"
+    token_alice = jwt.encode({"sub": "user-alice"}, secret, algorithm="HS256")
+    token_bob = jwt.encode({"sub": "user-bob"}, secret, algorithm="HS256")
+
+    mini = FastAPI()
+    mini.add_middleware(
+        RateLimitMiddleware,
+        api_prefix="/api/v1",
+        auth_rpm=2,
+        chat_rpm=2,
+        enabled=True,
+        jwt_secret=secret,
+        jwt_algorithm="HS256",
+    )
+
+    @mini.post("/api/v1/auth/login")
+    async def _login(request: Request) -> dict[str, Any]:
+        data: dict[str, Any] = await request.json()
+        return {"email": data["email"]}
+
+    @mini.post("/api/v1/chat/sessions/1/messages")
+    async def _chat() -> dict[str, str]:
+        return {"ok": "true"}
+
+    streamlit_xff = {"X-Forwarded-For": "10.20.1.55"}
+    async with AsyncClient(transport=ASGITransport(app=mini), base_url="http://test") as client:
+        # 1. /chat/* keyed by verified JWT sub: Alice hits 429, Bob still succeeds on same IP
+        alice_h = {**streamlit_xff, "Authorization": f"Bearer {token_alice}"}
+        bob_h = {**streamlit_xff, "Authorization": f"Bearer {token_bob}"}
+        assert (
+            await client.post("/api/v1/chat/sessions/1/messages", headers=alice_h)
+        ).status_code == 200
+        assert (
+            await client.post("/api/v1/chat/sessions/1/messages", headers=alice_h)
+        ).status_code == 200
+        assert (
+            await client.post("/api/v1/chat/sessions/1/messages", headers=alice_h)
+        ).status_code == 429
+        assert (
+            await client.post("/api/v1/chat/sessions/1/messages", headers=bob_h)
+        ).status_code == 200
+
+        # 2. /auth/login keyed per (IP, email) & downstream JSON body remains intact
+        r1 = await client.post(
+            "/api/v1/auth/login", headers=streamlit_xff, json={"email": "Alice@Test.io"}
+        )
+        assert r1.status_code == 200 and r1.json() == {"email": "Alice@Test.io"}
+        r2 = await client.post(
+            "/api/v1/auth/login", headers=streamlit_xff, json={"email": "alice@test.io"}
+        )
+        assert r2.status_code == 200
+        r3 = await client.post(
+            "/api/v1/auth/login", headers=streamlit_xff, json={"email": "alice@test.io"}
+        )
+        assert r3.status_code == 429
+        r_bob = await client.post(
+            "/api/v1/auth/login", headers=streamlit_xff, json={"email": "bob@test.io"}
+        )
+        assert r_bob.status_code == 200 and r_bob.json() == {"email": "bob@test.io"}
+
+
+@pytest.mark.asyncio
+async def test_api_reaper_loop_runs_and_stops_cleanly() -> None:
+    import asyncio
+
+    from backend.main import _run_reaper_loop
+    from ingestion.reaper import ReaperReport
+
+    ticks = 0
+    stop_event = asyncio.Event()
+
+    class _FakeReaper:
+        async def run_once(self) -> ReaperReport:
+            nonlocal ticks
+            ticks += 1
+            stop_event.set()
+            return ReaperReport(lock_acquired=True, stale_jobs_recovered=1)
+
+    await _run_reaper_loop(_FakeReaper(), interval_s=0.01, stop_event=stop_event)
+    assert ticks == 1
+
+
+def test_estimate_query_cost_usd() -> None:
+    from backend.services.chat_service import estimate_query_cost_usd
+
+    cost = estimate_query_cost_usd(prompt_tokens=1000, completion_tokens=500, rerank_called=True)
+    # 1000 * 0.035/1M (0.000035) + 500 * 0.14/1M (0.000070) + rerank (0.001) = 0.001105
+    assert cost == pytest.approx(0.001105)
+    assert estimate_query_cost_usd(prompt_tokens=0, completion_tokens=0, rerank_called=False) == 0.0

@@ -181,26 +181,6 @@ resource "aws_security_group" "rds" {
   }
 }
 
-resource "aws_security_group" "qdrant" {
-  name        = "${var.name_prefix}-qdrant-sg"
-  description = "Qdrant EC2 reachable ONLY from API and Worker SGs"
-  vpc_id      = aws_vpc.this.id
-
-  ingress {
-    from_port       = 6333
-    to_port         = 6333
-    protocol        = "tcp"
-    security_groups = [aws_security_group.ecs_api.id, aws_security_group.ecs_worker.id]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-}
-
 output "vpc_id" { value = aws_vpc.this.id }
 output "public_subnet_ids" { value = aws_subnet.public[*].id }
 output "private_subnet_ids" { value = aws_subnet.private[*].id }
@@ -209,4 +189,3 @@ output "ecs_api_sg_id" { value = aws_security_group.ecs_api.id }
 output "ecs_frontend_sg_id" { value = aws_security_group.ecs_frontend.id }
 output "ecs_worker_sg_id" { value = aws_security_group.ecs_worker.id }
 output "rds_sg_id" { value = aws_security_group.rds.id }
-output "qdrant_sg_id" { value = aws_security_group.qdrant.id }

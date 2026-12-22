@@ -5,12 +5,12 @@
 # ==============================================================================
 
 terraform {
-  required_version = ">= 1.10.0"
+  required_version = ">= 1.11.0"
 
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.70"
+      version = "~> 5.89"
     }
     random = {
       source  = "hashicorp/random"
@@ -19,9 +19,9 @@ terraform {
   }
 
   backend "s3" {
-    bucket       = "rag-platform-tfstate-070008302468-us-east-1"
+    bucket       = "rag-platform-tfstate-070008302468-us-west-2"
     key          = "rag-platform/demo/terraform.tfstate"
-    region       = "us-east-1"
+    region       = "us-west-2"
     encrypt      = true
     use_lockfile = true
   }

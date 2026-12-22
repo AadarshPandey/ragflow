@@ -35,7 +35,6 @@ from ingestion.exceptions import (
 )
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import ReceivedSQSMessage, SQSClient
-from rag.embeddings import EmbeddingProviderProtocol
 from storage.s3_client import S3StorageClient
 
 logger = logging.getLogger(__name__)
@@ -55,11 +54,9 @@ class IngestionWorker:
         db: DatabaseManager,
         s3: S3StorageClient,
         sqs: SQSClient,
-        embedder: EmbeddingProviderProtocol,
         indexer: Any,
         parser: DoclingDocumentParser | None = None,
         chunker: DocumentChunker | None = None,
-        reaper: Any | None = None,
     ) -> None:
         self._settings = settings
         self._db = db
@@ -70,9 +67,7 @@ class IngestionWorker:
             embedding_model=settings.embedding_model,
             max_tokens=448,
         )
-        self._embedder = embedder
         self._indexer = indexer
-        self._reaper = reaper
         self._worker_id = f"{socket.gethostname()}:{os.getpid()}"
         self._stop_event = asyncio.Event()
 
@@ -91,12 +86,8 @@ class IngestionWorker:
             pass
 
     async def run_forever(self) -> None:
-        """Main long-polling loop with optional periodic reaper task."""
+        """Main SQS FIFO long-polling loop (reaper runs in always-on API lifespan)."""
         logger.info("Ingestion worker starting", extra={"worker_id": self._worker_id})
-        reaper_task: asyncio.Task[None] | None = None
-        if self._reaper is not None:
-            reaper_task = asyncio.create_task(self._reaper_loop())
-
         try:
             while not self._stop_event.is_set():
                 self._touch_heartbeat_file()
@@ -117,31 +108,7 @@ class IngestionWorker:
                 for raw_msg in messages:
                     await self.process_sqs_message(raw_msg)
         finally:
-            if reaper_task is not None:
-                reaper_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await reaper_task
             logger.info("Ingestion worker stopped cleanly")
-
-    async def _reaper_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.sleep(self._settings.worker_reaper_interval_s)
-                if not self._stop_event.is_set() and self._reaper is not None:
-                    report = await self._reaper.run_once()
-                    if report.lock_acquired and report.has_actions:
-                        logger.info(
-                            "Reaper sweep completed recovery actions",
-                            extra={
-                                "stale_jobs_recovered": report.stale_jobs_recovered,
-                                "queued_jobs_requeued": report.queued_jobs_requeued,
-                                "deleting_docs_cleaned": report.deleting_docs_cleaned,
-                            },
-                        )
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                logger.error("Reaper tick failed: %s", exc)
 
     async def process_sqs_message(self, raw_msg: ReceivedSQSMessage) -> None:
         """Validate and process one SQS FIFO message end-to-end."""
@@ -280,25 +247,14 @@ class IngestionWorker:
 
                 await self._check_canceled(payload.document_id)
 
-                # Step 5: Embed & Index
+                # Step 5: Embed (BGE dense + BM25 sparse) & Index via LangChain QdrantVectorStore
                 await self._update_progress(
                     doc_id=payload.document_id,
                     job_id=payload.job_id,
                     status=DocumentStatus.EMBEDDING,
                     progress=0.6,
-                    message=f"Encoding {len(chunks)} chunks (dense + BM25 sparse)",
+                    message=f"Encoding and indexing {len(chunks)} chunks (dense + BM25 sparse)",
                 )
-                t2 = time.perf_counter()
-                embedded = await self._embed_in_batches(
-                    chunks=chunks,
-                    doc_id=payload.document_id,
-                    job_id=payload.job_id,
-                )
-                stage_timings["embed_ms"] = int((time.perf_counter() - t2) * 1000)
-
-                await self._check_canceled(payload.document_id)
-
-                t3 = time.perf_counter()
                 async with self._db.session_factory() as session:
                     doc_snapshot = await DocumentRepository(session).get_by_id(payload.document_id)
                     if doc_snapshot is None:
@@ -307,6 +263,19 @@ class IngestionWorker:
                     is_enabled = doc_snapshot.is_enabled
                     doc_metadata = doc_snapshot.doc_metadata
 
+                async def _on_batch_indexed(done: int, total: int) -> None:
+                    await self._check_canceled(payload.document_id)
+                    pct = 0.6 + 0.35 * (done / max(total, 1))
+                    await self._update_progress(
+                        doc_id=payload.document_id,
+                        job_id=payload.job_id,
+                        status=DocumentStatus.EMBEDDING,
+                        progress=round(pct, 3),
+                        message=f"Embedded & indexed {done}/{total} chunks",
+                        record_event=False,
+                    )
+
+                t2 = time.perf_counter()
                 try:
                     await self._indexer.index_document_chunks(
                         document_id=payload.document_id,
@@ -315,12 +284,14 @@ class IngestionWorker:
                         is_enabled=is_enabled,
                         doc_metadata=doc_metadata,
                         chunks=chunks,
-                        dense_vectors=embedded["dense"],
-                        sparse_vectors=embedded["sparse"],
+                        batch_size=self._settings.embedding_batch_size,
+                        on_batch_indexed=_on_batch_indexed,
                     )
+                except JobCanceledError:
+                    raise
                 except Exception as exc:
                     raise TransientIngestionError("QDRANT_INDEX_ERROR", str(exc)) from exc
-                stage_timings["index_ms"] = int((time.perf_counter() - t3) * 1000)
+                stage_timings["index_ms"] = int((time.perf_counter() - t2) * 1000)
                 final_message = f"Indexed {len(chunks)} chunks"
 
             # Step 6: Commit terminal success in DB, then delete SQS message
@@ -391,40 +362,6 @@ class IngestionWorker:
             hb_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await hb_task
-
-    async def _embed_in_batches(
-        self,
-        chunks: list[Any],
-        doc_id: Any,
-        job_id: Any,
-    ) -> dict[str, list[Any]]:
-        batch_size = self._settings.embedding_batch_size
-        dense_all: list[list[float]] = []
-        sparse_all: list[Any] = []
-        total = len(chunks)
-
-        for start in range(0, total, batch_size):
-            batch_texts = [c.text for c in chunks[start : start + batch_size]]
-            try:
-                dense_batch, sparse_batch = await asyncio.to_thread(
-                    self._embedder.embed_documents,
-                    batch_texts,
-                )
-            except Exception as exc:
-                raise TransientIngestionError("EMBEDDING_ERROR", str(exc)) from exc
-
-            dense_all.extend(dense_batch)
-            sparse_all.extend(sparse_batch)
-            pct = 0.6 + 0.35 * (min(start + batch_size, total) / max(total, 1))
-            await self._update_progress(
-                doc_id=doc_id,
-                job_id=job_id,
-                status=DocumentStatus.EMBEDDING,
-                progress=round(pct, 3),
-                message=f"Embedded {min(start + batch_size, total)}/{total} chunks",
-                record_event=False,
-            )
-        return {"dense": dense_all, "sparse": sparse_all}
 
     async def _heartbeat_and_visibility_loop(
         self,
@@ -649,9 +586,8 @@ async def _ensure_qdrant_with_retry(
 
 async def _run_worker_cli() -> None:
     from ingestion.indexer import DocumentIndexer
-    from ingestion.reaper import IngestionReaper
-    from rag.embeddings import HybridEmbeddingProvider
-    from rag.vector_store import QdrantVectorStore
+    from rag.embeddings import build_embeddings
+    from rag.vector_store import RAGVectorStore
 
     settings = get_settings()
     configure_logging(settings.log_level)
@@ -659,27 +595,19 @@ async def _run_worker_cli() -> None:
     db = DatabaseManager(settings)
     s3 = S3StorageClient(settings)
     sqs = SQSClient(settings)
-    vector_store = QdrantVectorStore(settings)
+    embeddings = build_embeddings(settings)
+    vector_store = RAGVectorStore(settings, embeddings=embeddings)
     await _ensure_qdrant_with_retry(vector_store)
 
-    embedder = HybridEmbeddingProvider.from_settings(settings)
     indexer = DocumentIndexer(vector_store)
-    reaper = IngestionReaper(
-        settings=settings,
-        db=db,
-        s3=s3,
-        sqs=sqs,
-        vector_store=vector_store,
-    )
-
+    # IngestionReaper runs in the always-on FastAPI API lifespan so recovery
+    # continues even when this Fargate Spot worker scales to 0.
     worker = IngestionWorker(
         settings=settings,
         db=db,
         s3=s3,
         sqs=sqs,
-        embedder=embedder,
         indexer=indexer,
-        reaper=reaper,
     )
 
     loop = asyncio.get_running_loop()

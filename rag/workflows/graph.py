@@ -1,146 +1,150 @@
-"""Unified async RAG pipeline supporting both non-streaming and SSE token streaming."""
+"""Compiled LangGraph StateGraph powering unified non-streaming and SSE streaming RAG."""
 
 from __future__ import annotations
 
-import time
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
 from backend.config import Settings
-from rag.llm import LLMClientProtocol, LLMUnavailableError, stream_llm_tokens
-from rag.prompts import build_qa_messages
-from rag.retriever import HybridRetriever
-from rag.workflows.nodes import RAGWorkflowNodes
+from rag.llm import extract_message_text
+from rag.retriever import HybridRerankRetriever
+from rag.workflows.nodes import (
+    RAGWorkflowNodes,
+    route_after_input,
+    route_after_rerank,
+    route_after_retrieval,
+)
 from rag.workflows.state import RAGState
 
 
-def _merge_state(state: RAGState, update: dict[str, Any]) -> RAGState:
-    merged: dict[str, Any] = dict(state)
-    merged.update(update)
-    return cast(RAGState, merged)
+def build_rag_graph(nodes: RAGWorkflowNodes) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """Compile the declarative LangGraph StateGraph for the RAG pipeline."""
+    builder: StateGraph[RAGState] = StateGraph(RAGState)
+    builder.add_node("query_input", nodes.query_input)
+    builder.add_node("query_rewrite", nodes.query_rewrite)
+    builder.add_node("hybrid_retrieval", nodes.hybrid_retrieval)
+    builder.add_node("rerank", nodes.rerank)
+    builder.add_node("no_context", nodes.no_context)
+    builder.add_node("context_builder", nodes.context_builder)
+    builder.add_node("answer_generation", nodes.answer_generation)
+    builder.add_node("response_formatter", nodes.response_formatter)
+
+    builder.add_edge(START, "query_input")
+    builder.add_conditional_edges(
+        "query_input",
+        route_after_input,
+        {
+            "query_rewrite": "query_rewrite",
+            "hybrid_retrieval": "hybrid_retrieval",
+        },
+    )
+    builder.add_edge("query_rewrite", "hybrid_retrieval")
+    builder.add_conditional_edges(
+        "hybrid_retrieval",
+        route_after_retrieval,
+        {
+            "rerank": "rerank",
+            "no_context": "no_context",
+        },
+    )
+    builder.add_conditional_edges(
+        "rerank",
+        route_after_rerank,
+        {
+            "response_formatter": "response_formatter",
+            "context_builder": "context_builder",
+            "no_context": "no_context",
+        },
+    )
+    builder.add_edge("no_context", END)
+    builder.add_edge("context_builder", "answer_generation")
+    builder.add_edge("answer_generation", "response_formatter")
+    builder.add_edge("response_formatter", END)
+    return builder.compile()
 
 
 class RAGWorkflow:
-    """Single plain-async RAG orchestrator shared by sync and SSE streaming chat paths."""
+    """Unified compiled LangGraph orchestrator shared by sync and SSE streaming chat paths."""
 
     def __init__(
         self,
         *,
         settings: Settings,
-        retriever: HybridRetriever,
-        llm: LLMClientProtocol,
+        retriever: HybridRerankRetriever,
+        llm: BaseChatModel,
     ) -> None:
         self._settings = settings
-        self._llm = llm
         self._nodes = RAGWorkflowNodes(
             settings=settings,
             retriever=retriever,
             llm=llm,
         )
+        self._graph = build_rag_graph(self._nodes)
 
-    async def _prepare_context(self, initial_state: RAGState) -> RAGState:
-        """Run shared input, optional rewrite, hybrid retrieval + rerank, and context builder."""
-        state = _merge_state(initial_state, await self._nodes.query_input(initial_state))
-        if state.get("trimmed_history"):
-            state = _merge_state(state, await self._nodes.query_rewrite(state))
-        state = _merge_state(state, await self._nodes.retrieve_and_rerank(state))
-
-        if not state.get("chunks"):
-            return _merge_state(state, await self._nodes.no_context(state))
-
-        return _merge_state(state, await self._nodes.context_builder(state))
+    @property
+    def graph(self) -> CompiledStateGraph[Any, Any, Any, Any]:
+        """Expose the compiled LangGraph graph for inspection or Mermaid diagram export."""
+        return self._graph
 
     async def ainvoke(self, initial_state: RAGState) -> RAGState:
-        """Execute full RAG pipeline non-streaming."""
-        state = await self._prepare_context(initial_state)
-        if not state.get("chunks"):
-            return state
-        state = _merge_state(state, await self._nodes.answer_generation(state))
-        return _merge_state(state, await self._nodes.response_formatter(state))
+        """Execute full compiled LangGraph RAG workflow non-streaming."""
+        result = await self._graph.ainvoke(initial_state)
+        return cast(RAGState, result)
 
     async def astream_events(self, initial_state: RAGState) -> AsyncIterator[tuple[str, Any]]:
-        """Run shared retrieval/rerank stages with live status events, then stream tokens."""
-        state = _merge_state(initial_state, await self._nodes.query_input(initial_state))
-        if state.get("trimmed_history"):
-            yield (
-                "status",
-                {
-                    "stage": "query_rewrite",
-                    "message": "Analyzing question and chat history...",
-                },
-            )
-            state = _merge_state(state, await self._nodes.query_rewrite(state))
+        """Execute the same compiled LangGraph with modern v2 multi-mode streaming.
 
-        yield (
-            "status",
-            {
-                "stage": "retrieval",
-                "message": "Searching knowledge base (hybrid dense + BM25) and reranking...",
-            },
-        )
-        state = _merge_state(state, await self._nodes.retrieve_and_rerank(state))
+        Streams ``("status", ...)``, ``("token", ...)``, ``("error", ...)``, and ``("final", ...)``
+        events while strictly isolating ``answer_generation`` tokens from ``query_rewrite``.
+        """
+        final_state: RAGState = dict(initial_state)  # type: ignore[assignment]
+        streamed_any_token = False
 
-        if not state.get("chunks"):
-            state = _merge_state(state, await self._nodes.no_context(state))
-            yield "token", {"token": state["answer"]}
-            yield "final", state
-            return
+        async for part in self._graph.astream(
+            initial_state,
+            stream_mode=["custom", "messages", "values"],
+            version="v2",
+        ):
+            part_type = part["type"]
+            data = part["data"]
 
-        state = _merge_state(state, await self._nodes.context_builder(state))
-        chunk_count = len(state["chunks"])
-        yield (
-            "status",
-            {
-                "stage": "generation",
-                "message": (
-                    f"Generating grounded answer from {chunk_count} retrieved chunk(s) "
-                    f"via Amazon Bedrock ({self._settings.bedrock_model_id})..."
-                ),
-            },
-        )
+            if part_type == "custom" and isinstance(data, dict):
+                kind = data.get("type")
+                if kind == "status":
+                    yield (
+                        "status",
+                        {
+                            "stage": str(data.get("stage", "")),
+                            "message": str(data.get("message", "")),
+                        },
+                    )
+                elif kind == "error":
+                    yield "error", {"message": str(data.get("message", ""))}
 
-        messages = build_qa_messages(
-            question=state["question"],
-            context=state.get("context", ""),
-            history=state.get("trimmed_history") or [],
-            not_found_message=self._settings.not_found_message,
-        )
+            elif part_type == "messages":
+                msg_chunk, metadata = data
+                if (
+                    isinstance(metadata, dict)
+                    and metadata.get("langgraph_node") == "answer_generation"
+                    and isinstance(msg_chunk, (AIMessageChunk, AIMessage))
+                ):
+                    token = extract_message_text(msg_chunk)
+                    if token:
+                        streamed_any_token = True
+                        yield "token", {"token": token}
 
-        t0 = time.perf_counter()
-        collected: list[str] = []
-        try:
-            async for token in stream_llm_tokens(
-                self._llm,
-                messages,
-                timeout_s=float(self._settings.llm_timeout_s),
-            ):
-                collected.append(token)
-                yield "token", {"token": token}
-        except LLMUnavailableError as exc:
-            err_msg = str(exc)
-            timings = dict(state.get("node_timings") or {})
-            timings["answer_generation"] = round((time.perf_counter() - t0) * 1000, 2)
-            state = _merge_state(
-                state,
-                {
-                    "answer": err_msg,
-                    "citations": [],
-                    "errors": [*list(state.get("errors") or []), err_msg],
-                    "node_timings": timings,
-                },
-            )
-            yield "error", {"message": err_msg}
-            yield "final", state
-            return
+            elif part_type == "values" and isinstance(data, dict):
+                final_state = cast(RAGState, data)
 
-        timings = dict(state.get("node_timings") or {})
-        timings["answer_generation"] = round((time.perf_counter() - t0) * 1000, 2)
-        state = _merge_state(
-            state,
-            {
-                "answer": "".join(collected).strip(),
-                "node_timings": timings,
-            },
-        )
-        state = _merge_state(state, await self._nodes.response_formatter(state))
-        yield "final", state
+        # Short-circuited no_context path (or non-streaming fake model) emits answer as one token
+        if not streamed_any_token and not final_state.get("errors"):
+            answer_text = final_state.get("answer")
+            if answer_text:
+                yield "token", {"token": answer_text}
+
+        yield "final", final_state

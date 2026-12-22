@@ -1,11 +1,11 @@
 """Retrieval evaluation metrics (Hit@k, Recall@k, MRR).
 
-Compares Dense-Only baseline retrieval against Hybrid (dense + BM25 RRF) + Cross-Encoder reranker
+Compares Dense-Only baseline retrieval against Hybrid (dense + BM25 RRF) + Amazon Rerank 1.0
 and writes parameters and metrics to local JSON reports.
 
 Modes:
-- ``--mode live``: runs real BAAI/bge-small-en-v1.5 + Qdrant/bm25 + BAAI/bge-reranker-base
-  models to produce publishable retrieval metrics.
+- ``--mode live``: runs real BAAI/bge-small-en-v1.5 + Qdrant/bm25 + Amazon Bedrock Rerank 1.0
+  (``amazon.rerank-v1:0`` in ``us-west-2``) to produce publishable retrieval metrics.
 - ``--mode offline``: deterministic synthetic CI smoke test verifying pipeline wiring and
   metric calculations without model downloads (NOT real model accuracy/lift).
 """
@@ -18,20 +18,25 @@ import json
 import sys
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from langchain_core.callbacks import Callbacks
+from langchain_core.documents import BaseDocumentCompressor, Document
+from langchain_core.embeddings import Embeddings
+from langchain_qdrant import SparseEmbeddings, SparseVector
 from qdrant_client import QdrantClient
 
 from backend.config import Settings, get_settings
 from ingestion.chunker import DocumentChunk
 from ingestion.indexer import DocumentIndexer
-from rag.embeddings import EmbeddingProviderProtocol, HybridEmbeddingProvider
-from rag.reranker import CrossEncoderReranker, RerankerProtocol
-from rag.retriever import HybridRetriever
-from rag.vector_store import QdrantVectorStore, RetrievedChunk
+from rag.embeddings import HybridEmbeddings, build_embeddings
+from rag.reranker import BedrockDocumentReranker
+from rag.retriever import HybridRerankRetriever
+from rag.vector_store import RAGVectorStore, RetrievedChunk, document_to_retrieved_chunk
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +80,7 @@ def is_chunk_relevant(chunk: RetrievedChunk, example: GoldenExample) -> bool:
 
 def compute_retrieval_metrics(
     per_query_results: list[tuple[GoldenExample, list[RetrievedChunk]]],
-    ks: tuple[int, ...] = (3, 6, 10),
+    ks: tuple[int, ...] = (3, 5),
 ) -> dict[str, float]:
     """Compute Hit@k, Recall@k, MRR, and unanswerable empty-rejection accuracy."""
     answerable = [(ex, res) for ex, res in per_query_results if ex.query_type != "unanswerable"]
@@ -304,21 +309,20 @@ def _build_eval_corpus() -> list[tuple[str, list[DocumentChunk]]]:
     ]
 
 
-class _OfflineLexicalSemanticEncoder:
-    """Synthetic deterministic encoder for --mode offline CI smoke tests (not real embeddings)."""
+def _eval_tokens(text: str) -> list[str]:
+    return [t.strip(".,!?;:()\"'`>").lower() for t in text.split() if len(t.strip(".,!?;:()")) > 2]
+
+
+class _OfflineDenseEmbeddings(Embeddings):
+    """Synthetic deterministic dense encoder for --mode offline CI smoke tests."""
 
     def __init__(self, dim: int = 32) -> None:
         self._dim = dim
 
-    def _tokens(self, text: str) -> list[str]:
-        return [
-            t.strip(".,!?;:()\"'`>").lower() for t in text.split() if len(t.strip(".,!?;:()")) > 2
-        ]
-
-    def _dense(self, text: str) -> list[float]:
+    def _encode(self, text: str) -> list[float]:
         # Coarser semantic hash (intentionally weaker on rare IDs than exact sparse BM25!)
         vec = [0.0] * self._dim
-        for tok in self._tokens(text):
+        for tok in _eval_tokens(text):
             if any(ch.isdigit() for ch in tok):
                 # Dense models struggle with opaque error codes / expense codes
                 continue
@@ -327,52 +331,105 @@ class _OfflineLexicalSemanticEncoder:
         norm = sum(v * v for v in vec) ** 0.5 or 1.0
         return [v / norm for v in vec]
 
-    def _sparse(self, text: str) -> Any:
-        from rag.embeddings import SparseVectorData
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._encode(t) for t in texts]
 
+    def embed_query(self, text: str) -> list[float]:
+        return self._encode(text)
+
+
+class _OfflineSparseEmbeddings(SparseEmbeddings):
+    """Synthetic deterministic sparse encoder for --mode offline CI smoke tests."""
+
+    def _encode(self, text: str) -> SparseVector:
         counts: dict[int, float] = {}
-        for tok in self._tokens(text):
+        for tok in _eval_tokens(text):
             idx = abs(hash(tok)) % 50000
             counts[idx] = counts.get(idx, 0.0) + 1.0
         indices = sorted(counts.keys())
-        return SparseVectorData(indices=indices, values=[counts[i] for i in indices])
+        return SparseVector(indices=indices, values=[counts[i] for i in indices])
 
-    def embed_documents(self, texts: list[str]) -> tuple[list[list[float]], list[Any]]:
-        return [self._dense(t) for t in texts], [self._sparse(t) for t in texts]
+    def embed_documents(self, texts: list[str]) -> list[SparseVector]:
+        return [self._encode(t) for t in texts]
 
-    def embed_query(self, query: str) -> tuple[list[float], Any]:
-        return self._dense(query), self._sparse(query)
+    def embed_query(self, text: str) -> SparseVector:
+        return self._encode(text)
 
 
-class _OfflineCrossEncoder:
-    """Synthetic lexical reranker for --mode offline CI smoke tests (not real cross-encoder)."""
+_OFFLINE_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "are",
+        "was",
+        "were",
+        "with",
+        "from",
+        "that",
+        "this",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "how",
+        "does",
+        "into",
+        "can",
+        "not",
+        "has",
+        "have",
+        "had",
+        "your",
+        "our",
+    }
+)
 
-    async def rerank(
+
+class _OfflineLexicalReranker(BaseDocumentCompressor):
+    """Synthetic lexical BaseDocumentCompressor for --mode offline CI smoke tests."""
+
+    top_n: int = 5
+    score_threshold: float = 0.05
+
+    def compress_documents(
         self,
+        documents: Sequence[Document],
         query: str,
-        candidates: list[RetrievedChunk],
-        *,
-        top_k: int = 6,
-        score_threshold: float = 0.35,
-    ) -> list[RetrievedChunk]:
-        q_terms = {t.strip(".,!?;:()\"'`").lower() for t in query.split() if len(t) > 2}
-        scored: list[RetrievedChunk] = []
-        for cand in candidates:
-            c_terms = {t.strip(".,!?;:()\"'`").lower() for t in cand.content.split() if len(t) > 2}
+        callbacks: Callbacks | None = None,
+    ) -> Sequence[Document]:
+        del callbacks
+        q_terms = {
+            cleaned
+            for t in query.split()
+            if len(cleaned := t.strip(".,!?;:()\"'`").lower()) > 2
+            and cleaned not in _OFFLINE_STOPWORDS
+        }
+        scored: list[Document] = []
+        for cand in documents:
+            c_terms = {
+                cleaned
+                for t in cand.page_content.split()
+                if len(cleaned := t.strip(".,!?;:()\"'`").lower()) > 2
+                and cleaned not in _OFFLINE_STOPWORDS
+            }
             overlap = len(q_terms & c_terms)
             precision = overlap / max(len(q_terms), 1)
-            # Strong exact-ID / code bonus mimicking cross-encoder token interaction
+            # Strong exact-ID / code bonus mimicking reranker relevance scoring
             exact_code_bonus = (
                 0.25
                 if any(any(ch.isdigit() for ch in t) and t in c_terms for t in q_terms)
                 else 0.0
             )
             score = min(0.99, round(precision * 0.85 + exact_code_bonus, 4))
-            cand.rerank_score = score
-            if score >= score_threshold:
-                scored.append(cand)
-        scored.sort(key=lambda c: c.rerank_score or 0.0, reverse=True)
-        return scored[:top_k]
+            if score >= self.score_threshold:
+                meta = dict(cand.metadata)
+                meta["rerank_score"] = score
+                scored.append(Document(page_content=cand.page_content, metadata=meta))
+        scored.sort(key=lambda d: float(d.metadata.get("rerank_score", 0.0)), reverse=True)
+        return scored[: self.top_n]
 
 
 async def run_retrieval_benchmark(
@@ -381,19 +438,23 @@ async def run_retrieval_benchmark(
     settings: Settings,
     mode: str = "offline",
     output_dir: Path | None = None,
+    live_delay_s: float = 0.75,
 ) -> dict[str, Any]:
     """Run Dense-Only baseline vs Hybrid+Rerank benchmark and optionally save JSON."""
     examples = load_golden_set(golden_path)
 
-    embeddings: EmbeddingProviderProtocol
-    reranker: RerankerProtocol
+    embeddings: HybridEmbeddings
+    reranker: BaseDocumentCompressor
     if mode == "live":
-        embeddings = HybridEmbeddingProvider.from_settings(settings)
-        reranker = CrossEncoderReranker.from_settings(settings)
+        embeddings = build_embeddings(settings)
+        reranker = BedrockDocumentReranker.from_settings(settings)
         eval_dim = settings.embedding_dim
     else:
-        embeddings = _OfflineLexicalSemanticEncoder(dim=32)
-        reranker = _OfflineCrossEncoder()
+        embeddings = HybridEmbeddings(
+            dense=_OfflineDenseEmbeddings(dim=32),
+            sparse=_OfflineSparseEmbeddings(),
+        )
+        reranker = _OfflineLexicalReranker()
         eval_dim = 32
 
     eval_settings = Settings(
@@ -403,13 +464,16 @@ async def run_retrieval_benchmark(
         s3_bucket=settings.s3_bucket,
         aws_region=settings.aws_region,
     )
-    store = QdrantVectorStore(eval_settings, client=QdrantClient(":memory:"))
+    store = RAGVectorStore(
+        eval_settings,
+        embeddings=embeddings,
+        client=QdrantClient(":memory:"),
+    )
     await store.ensure_collection()
     indexer = DocumentIndexer(store)
     kb_id = uuid.uuid4()
 
     for doc_name, chunks in _build_eval_corpus():
-        dense_vecs, sparse_vecs = embeddings.embed_documents([c.text for c in chunks])
         await indexer.index_document_chunks(
             document_id=uuid.uuid4(),
             knowledge_base_id=kb_id,
@@ -417,45 +481,82 @@ async def run_retrieval_benchmark(
             is_enabled=True,
             doc_metadata={},
             chunks=chunks,
-            dense_vectors=dense_vecs,
-            sparse_vectors=sparse_vecs,
         )
 
-    retriever = HybridRetriever(store, embeddings, reranker)
+    retriever = HybridRerankRetriever(
+        vector_store=store,
+        reranker=reranker,
+        candidate_k=settings.retrieval_candidates,
+        top_k=settings.retrieval_top_k,
+        score_threshold=settings.score_threshold,
+    )
+    eval_top_k = settings.retrieval_top_k
 
     # --- Run 1: Dense-Only Baseline ---
     t_dense = time.perf_counter()
     dense_results: list[tuple[GoldenExample, list[RetrievedChunk]]] = []
     for ex in examples:
-        q_dense, _ = embeddings.embed_query(ex.query)
-        hits = await store.dense_search(
-            dense_vector=q_dense,
+        docs = await store.dense_search(
+            query=ex.query,
             kb_ids=[kb_id],
-            top_k=10,
+            top_k=eval_top_k,
             score_threshold=0.50,
         )
-        dense_results.append((ex, hits))
+        dense_results.append((ex, [document_to_retrieved_chunk(d) for d in docs]))
     dense_metrics = compute_retrieval_metrics(dense_results)
     dense_metrics["avg_latency_ms"] = round(
         ((time.perf_counter() - t_dense) * 1000) / max(len(examples), 1), 2
     )
 
-    # --- Run 2: Hybrid RRF + Cross-Encoder Reranker ---
+    # --- Run 2: Hybrid RRF (top 50) + Amazon Bedrock Rerank 1.0 (best 5) ---
+    # Fetch unfiltered top-k rerank scores once, then apply threshold locally so we can
+    # evaluate both settings.score_threshold and a calibration sweep (0.20 / 0.35 / 0.50)
+    # without multiplying Bedrock API calls.
     t_hyb = time.perf_counter()
-    hybrid_results: list[tuple[GoldenExample, list[RetrievedChunk]]] = []
-    for ex in examples:
+    raw_hybrid_results: list[tuple[GoldenExample, list[RetrievedChunk]]] = []
+    for idx, ex in enumerate(examples):
+        if mode == "live" and idx > 0 and live_delay_s > 0:
+            await asyncio.sleep(live_delay_s)
         res = await retriever.retrieve_and_rerank(
             query=ex.query,
             kb_ids=[kb_id],
             candidate_k=settings.retrieval_candidates,
-            top_k=10,
-            score_threshold=settings.score_threshold,
+            top_k=eval_top_k,
+            score_threshold=0.0,
         )
-        hybrid_results.append((ex, res.chunks))
+        raw_hybrid_results.append((ex, res.chunks))
+        if mode == "live":
+            top_score = res.chunks[0].rerank_score if res.chunks else None
+            print(
+                f"[{idx + 1}/{len(examples)}] {ex.query_id} ({ex.query_type}): "
+                f"top1_rerank={top_score} ({res.rerank_ms} ms)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _filter_by_threshold(
+        threshold: float,
+    ) -> list[tuple[GoldenExample, list[RetrievedChunk]]]:
+        return [
+            (ex, [c for c in chunks if (c.rerank_score or 0.0) >= threshold])
+            for ex, chunks in raw_hybrid_results
+        ]
+
+    hybrid_results = _filter_by_threshold(settings.score_threshold)
     hybrid_metrics = compute_retrieval_metrics(hybrid_results)
-    hybrid_metrics["avg_latency_ms"] = round(
-        ((time.perf_counter() - t_hyb) * 1000) / max(len(examples), 1), 2
+    live_sleep_ms = (
+        max(len(examples) - 1, 0) * live_delay_s * 1000.0
+        if mode == "live" and live_delay_s > 0
+        else 0.0
     )
+    hybrid_metrics["avg_latency_ms"] = round(
+        max(((time.perf_counter() - t_hyb) * 1000) - live_sleep_ms, 0.0) / max(len(examples), 1),
+        2,
+    )
+    sweep_thresholds = sorted({0.05, 0.20, 0.35, 0.50, round(settings.score_threshold, 2)})
+    threshold_sweep = {
+        f"{th:.2f}": compute_retrieval_metrics(_filter_by_threshold(th)) for th in sweep_thresholds
+    }
 
     store.close()
     report: dict[str, Any] = {
@@ -473,10 +574,11 @@ async def run_retrieval_benchmark(
             "retrieval_candidates": settings.retrieval_candidates,
             "score_threshold": settings.score_threshold,
             "dense_baseline_threshold": 0.50,
-            "top_k": 10,
+            "top_k": eval_top_k,
         },
         "dense_only": dense_metrics,
         "hybrid_rrf_rerank": hybrid_metrics,
+        "threshold_sweep": threshold_sweep,
     }
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -502,6 +604,12 @@ def main() -> int:
         default="eval/runs",
         help="Directory to write local JSON evaluation reports (pass empty string to skip)",
     )
+    parser.add_argument(
+        "--live-delay-s",
+        type=float,
+        default=0.75,
+        help="Delay in seconds between live Bedrock Rerank queries to respect account TPS limits",
+    )
     args = parser.parse_args()
 
     settings = get_settings()
@@ -512,6 +620,7 @@ def main() -> int:
             settings=settings,
             mode=args.mode,
             output_dir=out_dir,
+            live_delay_s=args.live_delay_s,
         )
     )
     print(json.dumps(report, indent=2))

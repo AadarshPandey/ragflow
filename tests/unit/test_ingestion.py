@@ -32,7 +32,6 @@ from ingestion.exceptions import PermanentIngestionError
 from ingestion.worker import IngestionWorker
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import ReceivedSQSMessage
-from rag.embeddings import SparseVectorData
 
 
 def _build_sample_docling_doc() -> DoclingDocument:
@@ -157,18 +156,6 @@ class _InMemorySQS:
         return "dlq-1"
 
 
-class _InMemoryEmbedder:
-    def embed_documents(self, texts: list[str]) -> tuple[list[list[float]], list[SparseVectorData]]:
-        return (
-            [[0.1] * 8 for _ in texts],
-            [SparseVectorData(indices=[1], values=[1.0]) for _ in texts],
-        )
-
-    def embed_query(self, query: str) -> tuple[list[float], SparseVectorData]:
-        del query
-        return [0.1] * 8, SparseVectorData(indices=[1], values=[1.0])
-
-
 class _InMemoryIndexer:
     def __init__(self) -> None:
         self.indexed_chunks: int = 0
@@ -176,6 +163,9 @@ class _InMemoryIndexer:
     async def index_document_chunks(self, **kwargs: Any) -> int:
         count = len(kwargs["chunks"])
         self.indexed_chunks += count
+        callback = kwargs.get("on_batch_indexed")
+        if callback is not None:
+            await callback(count, count)
         return count
 
 
@@ -208,9 +198,9 @@ async def test_worker_processes_message_and_handles_poison_message() -> None:
                 embedding_model=settings.embedding_model,
                 chunk_method=ChunkMethod.GENERAL,
                 chunk_max_tokens=448,
-                retrieval_candidates=30,
-                retrieval_top_k=6,
-                score_threshold=0.35,
+                retrieval_candidates=50,
+                retrieval_top_k=5,
+                score_threshold=0.05,
             )
             doc_id = uuid.uuid4()
             s3_key = f"kb/{kb.id}/doc/{doc_id}/original/policy.md"
@@ -238,7 +228,6 @@ async def test_worker_processes_message_and_handles_poison_message() -> None:
             db=db,
             s3=s3,  # type: ignore[arg-type]
             sqs=sqs,  # type: ignore[arg-type]
-            embedder=_InMemoryEmbedder(),
             indexer=indexer,
             parser=DoclingDocumentParser(enable_ocr=False, enable_table_structure=False),
             chunker=DocumentChunker(
@@ -290,7 +279,6 @@ async def test_worker_processes_message_and_handles_poison_message() -> None:
             assert refreshed_job.status == JobStatus.SUCCEEDED
             assert "parse_ms" in refreshed_job.stage_timings
             assert "chunk_ms" in refreshed_job.stage_timings
-            assert "embed_ms" in refreshed_job.stage_timings
             assert "index_ms" in refreshed_job.stage_timings
     finally:
         await db.dispose()

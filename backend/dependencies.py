@@ -18,8 +18,8 @@ from messaging.sqs_client import SQSClient
 from storage.s3_client import S3StorageClient
 
 if TYPE_CHECKING:
-    from rag.retriever import HybridRetriever
-    from rag.vector_store import QdrantVectorStore
+    from rag.retriever import HybridRerankRetriever
+    from rag.vector_store import RAGVectorStore
     from rag.workflows.graph import RAGWorkflow
 
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -46,13 +46,13 @@ def get_sqs_client(request: Request) -> SQSClient | None:
     return sqs
 
 
-def get_vector_store(request: Request) -> QdrantVectorStore | None:
-    store: QdrantVectorStore | None = getattr(request.app.state, "vector_store", None)
+def get_vector_store(request: Request) -> RAGVectorStore | None:
+    store: RAGVectorStore | None = getattr(request.app.state, "vector_store", None)
     return store
 
 
-def get_retriever(request: Request) -> HybridRetriever | None:
-    retriever: HybridRetriever | None = getattr(request.app.state, "retriever", None)
+def get_retriever(request: Request) -> HybridRerankRetriever | None:
+    retriever: HybridRerankRetriever | None = getattr(request.app.state, "retriever", None)
     return retriever
 
 

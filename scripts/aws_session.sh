@@ -11,7 +11,7 @@
 set -euo pipefail
 
 TF_DIR="infrastructure/terraform"
-AWS_REGION="${RAG_AWS_REGION:-us-east-1}"
+AWS_REGION="${RAG_AWS_REGION:-us-west-2}"
 IMAGE_TAG="${IMAGE_TAG:-$(git rev-parse --short HEAD 2>/dev/null || echo latest)}"
 
 cmd="${1:-help}"
@@ -19,7 +19,7 @@ cmd="${1:-help}"
 case "$cmd" in
   bootstrap-ecr)
     echo "[aws-session] Provisioning ECR repositories first..."
-    terraform -chdir="$TF_DIR" init
+    terraform -chdir="$TF_DIR" init -reconfigure
     terraform -chdir="$TF_DIR" apply -target=module.storage -auto-approve
 
     ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -43,13 +43,13 @@ case "$cmd" in
 
   plan)
     echo "[aws-session] Previewing Terraform plan (image_tag=${IMAGE_TAG})..."
-    terraform -chdir="$TF_DIR" init
+    terraform -chdir="$TF_DIR" init -reconfigure
     terraform -chdir="$TF_DIR" plan -var="image_tag=${IMAGE_TAG}"
     ;;
 
   up)
-    echo "[aws-session] Deploying AWS RAG Platform (Amazon Bedrock + Fargate Spot + Qdrant EC2 180-min auto-shutdown)..."
-    terraform -chdir="$TF_DIR" init
+    echo "[aws-session] Deploying AWS RAG Platform (Amazon Bedrock + Fargate Spot + Managed Qdrant Cloud)..."
+    terraform -chdir="$TF_DIR" init -reconfigure
     terraform -chdir="$TF_DIR" apply -var="image_tag=${IMAGE_TAG}"
     echo ""
     echo "==================================================================="
@@ -61,8 +61,9 @@ case "$cmd" in
 
   down)
     echo "[aws-session] Tearing down ALL AWS resources to guarantee $0 idle charges..."
+    terraform -chdir="$TF_DIR" init -reconfigure
     terraform -chdir="$TF_DIR" destroy
-    echo "[aws-session] Teardown complete."
+    echo "[aws-session] Teardown complete. (External Qdrant Cloud Free Cluster is preserved at \$0 idle.)"
     ;;
 
   status)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
 from collections import defaultdict, deque
 
+import jwt
 from fastapi import status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -18,6 +20,8 @@ from backend.errors import error_envelope
 from backend.logging import request_id_ctx
 
 logger = logging.getLogger(__name__)
+
+_MAX_AUTH_BODY_INSPECT_BYTES = 4096
 
 
 def _resolve_client_ip(request: Request) -> str:
@@ -69,7 +73,14 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    """In-process sliding-window rate limiter for /auth/* and /chat/* behind AWS ALB ($0 cost)."""
+    """In-process sliding-window rate limiter for /auth/* and /chat/* behind AWS ALB ($0 cost).
+
+    Because Streamlit proxies requests server-side via httpx (so all browser users share
+    the Streamlit container's IP in X-Forwarded-For), authenticated /chat/* (and /auth/me)
+    requests are keyed by verified JWT ``sub`` (user_id), while unauthenticated /auth/*
+    POST requests with a JSON ``email`` are keyed per ``(client_ip, email)`` with a
+    broader per-IP ceiling to block credential spraying without locking out other users.
+    """
 
     def __init__(
         self,
@@ -79,6 +90,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         auth_rpm: int = 20,
         chat_rpm: int = 60,
         enabled: bool = True,
+        jwt_secret: str | None = None,
+        jwt_algorithm: str = "HS256",
     ) -> None:
         super().__init__(app)
         self._auth_prefix = f"{api_prefix.rstrip('/')}/auth/"
@@ -86,7 +99,78 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._auth_rpm = auth_rpm
         self._chat_rpm = chat_rpm
         self._enabled = enabled
+        self._jwt_secret = jwt_secret
+        self._jwt_algorithm = jwt_algorithm
         self._buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+    def _extract_jwt_user_id(self, request: Request) -> str | None:
+        if not self._jwt_secret:
+            return None
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.lower().startswith("bearer "):
+            return None
+        raw_token = auth_header[7:].strip()
+        if not raw_token:
+            return None
+        try:
+            payload = jwt.decode(
+                raw_token,
+                self._jwt_secret,
+                algorithms=[self._jwt_algorithm],
+            )
+        except jwt.PyJWTError:
+            return None
+        sub = payload.get("sub")
+        if isinstance(sub, str) and sub.strip():
+            return sub.strip()
+        return None
+
+    async def _extract_auth_email(self, request: Request) -> str | None:
+        if request.method != "POST":
+            return None
+        content_type = request.headers.get("Content-Type", "").lower()
+        if "application/json" not in content_type:
+            return None
+        content_length = request.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                if int(content_length) > _MAX_AUTH_BODY_INSPECT_BYTES:
+                    return None
+            except ValueError:
+                return None
+        try:
+            raw = await request.body()
+        except Exception:
+            return None
+        if not raw or len(raw) > _MAX_AUTH_BODY_INSPECT_BYTES:
+            return None
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        email = data.get("email")
+        if isinstance(email, str) and email.strip():
+            return email.strip().lower()
+        return None
+
+    def _check_buckets(
+        self,
+        checks: list[tuple[tuple[str, str], int]],
+        now: float,
+    ) -> int | None:
+        """Validate all (bucket_key, limit) pairs; return retry_after_s if any limit is hit."""
+        window_start = now - 60.0
+        for bucket_key, limit in checks:
+            bucket = self._buckets[bucket_key]
+            while bucket and bucket[0] < window_start:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                return max(1, int(60 - (now - bucket[0])))
+        for bucket_key, _limit in checks:
+            self._buckets[bucket_key].append(now)
+        return None
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if not self._enabled:
@@ -94,22 +178,33 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
         if path.startswith(self._auth_prefix):
-            scope, limit = "auth", self._auth_rpm
+            scope = "auth"
         elif path.startswith(self._chat_prefix):
-            scope, limit = "chat", self._chat_rpm
+            scope = "chat"
         else:
             return await call_next(request)
 
         client_ip = _resolve_client_ip(request)
-        now = time.monotonic()
-        window_start = now - 60.0
-        bucket = self._buckets[(scope, client_ip)]
+        user_id = self._extract_jwt_user_id(request)
+        checks: list[tuple[tuple[str, str], int]]
 
-        while bucket and bucket[0] < window_start:
-            bucket.popleft()
+        if scope == "chat":
+            key = f"user:{user_id}" if user_id else f"ip:{client_ip}"
+            checks = [(("chat", key), self._chat_rpm)]
+        elif user_id:
+            checks = [(("auth", f"user:{user_id}"), self._auth_rpm)]
+        else:
+            email = await self._extract_auth_email(request)
+            if email:
+                checks = [
+                    (("auth_email", f"{client_ip}:{email}"), self._auth_rpm),
+                    (("auth_ip_ceiling", client_ip), self._auth_rpm * 5),
+                ]
+            else:
+                checks = [(("auth", f"ip:{client_ip}"), self._auth_rpm)]
 
-        if len(bucket) >= limit:
-            retry_after = max(1, int(60 - (now - bucket[0])))
+        retry_after = self._check_buckets(checks, time.monotonic())
+        if retry_after is not None:
             return JSONResponse(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 content=error_envelope(
@@ -120,5 +215,4 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 headers={"Retry-After": str(retry_after)},
             )
 
-        bucket.append(now)
         return await call_next(request)

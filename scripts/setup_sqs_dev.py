@@ -54,7 +54,7 @@ def provision_sqs_dev(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Provision dev SQS FIFO queue + DLQ")
-    parser.add_argument("--region", default="us-east-1", help="AWS region")
+    parser.add_argument("--region", default="us-west-2", help="AWS region")
     parser.add_argument("--prefix", default="rag-ingestion-dev", help="Queue name prefix")
     parser.add_argument("--endpoint-url", default=None, help="Optional LocalStack/ElasticMQ URL")
     args = parser.parse_args()

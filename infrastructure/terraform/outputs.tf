@@ -9,7 +9,7 @@ output "api_docs_url" {
 }
 
 output "s3_bucket_name" {
-  description = "Private S3 bucket for documents, Docling JSON, and Qdrant snapshots"
+  description = "Private S3 bucket for uploaded documents and processed Docling JSON"
   value       = module.storage.s3_bucket_name
 }
 
@@ -36,9 +36,9 @@ output "bedrock_llm" {
   }
 }
 
-output "qdrant_instance_id" {
-  description = "EC2 instance ID of the Qdrant vector database server"
-  value       = module.qdrant.qdrant_instance_id
+output "qdrant_url" {
+  description = "Managed Qdrant Cloud cluster endpoint configured for ECS API and Worker"
+  value       = trimsuffix(trimspace(var.qdrant_url), "/")
 }
 
 output "ecs_cluster_name" {
@@ -47,10 +47,9 @@ output "ecs_cluster_name" {
 }
 
 output "budget_guardrail" {
-  description = "Configured cost ceiling and auto-shutdown safety settings"
+  description = "Configured AWS Budgets cost ceiling guardrail"
   value = {
-    budget_limit_usd        = var.budget_limit_usd
-    qdrant_shutdown_minutes = var.qdrant_shutdown_minutes
-    budget_name             = module.observability.budget_name
+    budget_limit_usd = var.budget_limit_usd
+    budget_name      = module.observability.budget_name
   }
 }

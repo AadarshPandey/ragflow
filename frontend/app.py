@@ -18,8 +18,8 @@ st.set_page_config(
 def main() -> None:
     st.title("RAG Platform - Intelligent Document Q&A")
     st.caption(
-        "Hybrid Retrieval (BGE-small + Qdrant BM25 + bge-reranker-base) · "
-        "Docling · Amazon SQS FIFO · Gemma 3 4B (Amazon Bedrock)"
+        "Hybrid Retrieval (BGE-small + Qdrant BM25 + Amazon Rerank 1.0) · "
+        "Docling · Amazon SQS FIFO · Amazon Nova Micro (Amazon Bedrock)"
     )
 
     with st.sidebar:

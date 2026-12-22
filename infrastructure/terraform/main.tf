@@ -25,8 +25,10 @@ module "messaging" {
 }
 
 module "secrets" {
-  source      = "./modules/secrets"
-  name_prefix = local.name_prefix
+  source                 = "./modules/secrets"
+  name_prefix            = local.name_prefix
+  qdrant_api_key         = var.qdrant_api_key
+  qdrant_api_key_version = var.qdrant_api_key_version
 }
 
 module "database" {
@@ -35,19 +37,6 @@ module "database" {
   private_subnet_ids = module.networking.private_subnet_ids
   rds_sg_id          = module.networking.rds_sg_id
   instance_class     = var.db_instance_class
-}
-
-module "qdrant" {
-  source                  = "./modules/qdrant"
-  name_prefix             = local.name_prefix
-  aws_region              = var.aws_region
-  subnet_id               = module.networking.public_subnet_ids[0]
-  qdrant_sg_id            = module.networking.qdrant_sg_id
-  qdrant_instance_type    = var.qdrant_instance_type
-  qdrant_shutdown_minutes = var.qdrant_shutdown_minutes
-  s3_bucket_name          = module.storage.s3_bucket_name
-  s3_bucket_arn           = module.storage.s3_bucket_arn
-  app_secrets_arn         = module.secrets.app_secrets_arn
 }
 
 module "ecs" {
@@ -71,8 +60,9 @@ module "ecs" {
   sqs_dlq_arn             = module.messaging.dlq_arn
   database_url_secret_arn = module.database.database_url_secret_arn
   app_secrets_arn         = module.secrets.app_secrets_arn
-  qdrant_private_ip       = module.qdrant.qdrant_private_ip
+  qdrant_url              = var.qdrant_url
   bedrock_model_id        = var.bedrock_model_id
+  bedrock_rerank_model_id = var.bedrock_rerank_model_id
   bedrock_region          = local.bedrock_region
   admin_email             = var.admin_email
   worker_max_count        = var.worker_max_count

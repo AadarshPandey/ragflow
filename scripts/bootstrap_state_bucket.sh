@@ -6,8 +6,8 @@
 # ==============================================================================
 set -euo pipefail
 
-STATE_BUCKET="${TF_STATE_BUCKET:-rag-platform-tfstate-070008302468-us-east-1}"
-AWS_REGION="${RAG_AWS_REGION:-us-east-1}"
+STATE_BUCKET="${TF_STATE_BUCKET:-rag-platform-tfstate-070008302468-us-west-2}"
+AWS_REGION="${RAG_AWS_REGION:-us-west-2}"
 
 echo "[bootstrap-state] Ensuring S3 bucket '${STATE_BUCKET}' in ${AWS_REGION}..."
 if aws s3api head-bucket --bucket "${STATE_BUCKET}" 2>/dev/null; then

@@ -1,86 +1,190 @@
-"""Cross-encoder reranker (BAAI/bge-reranker-base) with sigmoid normalization."""
+"""LangChain AWS BedrockRerank BaseDocumentCompressor (Amazon Rerank 1.0 in us-west-2)."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from typing import Any, Protocol
+from collections.abc import Sequence
+from typing import Any
 
-import torch
-from sentence_transformers import CrossEncoder
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
+from langchain_aws import BedrockRerank
+from langchain_core.callbacks import Callbacks
+from langchain_core.documents import BaseDocumentCompressor, Document
+from pydantic import ConfigDict, Field
 
 from backend.config import Settings
-from rag.vector_store import RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
+# One billable Amazon Bedrock Rerank query covers up to 100 document chunks.
+MAX_BEDROCK_RERANK_DOCS = 100
 
-class RerankerProtocol(Protocol):
-    """Interface implemented by CrossEncoderReranker and deterministic test fakes."""
-
-    async def rerank(
-        self,
-        query: str,
-        candidates: list[RetrievedChunk],
-        *,
-        top_k: int = 6,
-        score_threshold: float = 0.35,
-    ) -> list[RetrievedChunk]: ...
+_NON_RETRYABLE_RERANK_CODES = frozenset(
+    {
+        "AccessDeniedException",
+        "ValidationException",
+        "ResourceNotFoundException",
+        "UnrecognizedClientException",
+    }
+)
 
 
-class CrossEncoderReranker:
-    """Loads BAAI/bge-reranker-base once per process and scores candidates off the event loop."""
+class RerankerUnavailableError(RuntimeError):
+    """Raised when Amazon Bedrock Rerank is throttled, unreachable, or misconfigured."""
 
-    def __init__(
-        self,
-        model_name: str = "BAAI/bge-reranker-base",
-        device: str = "cpu",
-        max_length: int = 512,
-        model: Any | None = None,
-    ) -> None:
-        if model is not None:
-            self._model = model
-        else:
-            logger.info("Loading CrossEncoder reranker: %s on %s", model_name, device)
-            self._model = CrossEncoder(
-                model_name,
-                device=device,
-                max_length=max_length,
-                activation_fn=torch.nn.Sigmoid(),
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def build_bedrock_rerank_arn(model_id: str, region_name: str) -> str:
+    """Resolve a Bedrock rerank model ID or ARN to a full regional foundation-model ARN."""
+    cleaned = model_id.strip()
+    if cleaned.startswith("arn:"):
+        return cleaned
+    return f"arn:aws:bedrock:{region_name}::foundation-model/{cleaned}"
+
+
+def bedrock_rerank_error_to_unavailable(
+    exc: Exception,
+    model_arn: str,
+) -> RerankerUnavailableError:
+    """Translate botocore Bedrock Rerank failures into actionable RerankerUnavailableError."""
+    if isinstance(exc, RerankerUnavailableError):
+        return exc
+
+    if isinstance(exc, ClientError):
+        err = exc.response.get("Error", {})
+        code = str(err.get("Code", "ClientError"))
+        detail = str(err.get("Message", exc))
+        retryable = code not in _NON_RETRYABLE_RERANK_CODES
+        hint = ""
+        if code == "AccessDeniedException":
+            hint = (
+                " (Ensure IAM grants bedrock:Rerank on '*' and bedrock:InvokeModel on "
+                f"{model_arn}.)"
             )
-
-    @classmethod
-    def from_settings(cls, settings: Settings) -> CrossEncoderReranker:
-        return cls(
-            model_name=settings.reranker_model,
-            device=settings.embedding_device,
-            max_length=512,
+        return RerankerUnavailableError(
+            f"Amazon Bedrock Rerank ({model_arn}) failed ({code}): {detail}{hint}",
+            retryable=retryable,
         )
 
-    def _predict_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
-        scores = self._model.predict(pairs)
-        return [float(s) for s in scores]
+    return RerankerUnavailableError(
+        f"Amazon Bedrock Rerank ({model_arn}) is currently unavailable: {exc}",
+        retryable=True,
+    )
 
-    async def rerank(
-        self,
-        query: str,
-        candidates: list[RetrievedChunk],
+
+class BedrockDocumentReranker(BaseDocumentCompressor):
+    """LangChain BaseDocumentCompressor backed by langchain-aws BedrockRerank.
+
+    Wraps Amazon Rerank 1.0 (``amazon.rerank-v1:0`` in ``us-west-2``), maps ``relevance_score``
+    to ``rerank_score`` on non-mutating Document copies, and applies ``score_threshold`` gating
+    so zero surviving chunks cleanly trigger LangGraph's ``no_context`` short-circuit.
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    model_id: str = "amazon.rerank-v1:0"
+    region_name: str = "us-west-2"
+    top_n: int = 5
+    score_threshold: float = 0.05
+    timeout_s: float = 15.0
+    max_retries: int = 4
+    client: Any | None = Field(default=None, exclude=True)
+    reranker: BedrockRerank | None = Field(default=None, exclude=True)
+
+    @property
+    def model_arn(self) -> str:
+        return build_bedrock_rerank_arn(self.model_id, self.region_name)
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.reranker is None:
+            logger.info(
+                "Initializing LangChain BedrockRerank: %s in %s",
+                self.model_id,
+                self.region_name,
+            )
+            kwargs: dict[str, Any] = {
+                "model_arn": self.model_arn,
+                "region_name": self.region_name,
+                "top_n": self.top_n,
+                "config": BotoConfig(
+                    connect_timeout=min(self.timeout_s, 10.0),
+                    read_timeout=self.timeout_s,
+                    retries={"max_attempts": self.max_retries + 1, "mode": "adaptive"},
+                ),
+            }
+            if self.client is not None:
+                kwargs["client"] = self.client
+            self.reranker = BedrockRerank(**kwargs)
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
         *,
-        top_k: int = 6,
-        score_threshold: float = 0.35,
-    ) -> list[RetrievedChunk]:
-        """Score (query, candidate) pairs in a worker thread, filter by threshold, return top_k."""
-        if not candidates:
+        client: Any | None = None,
+    ) -> BedrockDocumentReranker:
+        return cls(
+            model_id=settings.reranker_model,
+            region_name=settings.effective_bedrock_rerank_region,
+            top_n=settings.retrieval_top_k,
+            score_threshold=settings.score_threshold,
+            timeout_s=float(settings.rerank_timeout_s),
+            max_retries=settings.rerank_max_retries,
+            client=client,
+        )
+
+    def with_overrides(
+        self,
+        *,
+        top_n: int | None = None,
+        score_threshold: float | None = None,
+    ) -> BedrockDocumentReranker:
+        """Return a lightweight shallow copy sharing the initialized BedrockRerank client."""
+        updates: dict[str, Any] = {}
+        if top_n is not None:
+            updates["top_n"] = top_n
+        if score_threshold is not None:
+            updates["score_threshold"] = score_threshold
+        if not updates:
+            return self
+        return self.model_copy(update=updates)
+
+    def compress_documents(
+        self,
+        documents: Sequence[Document],
+        query: str,
+        callbacks: Callbacks | None = None,
+    ) -> Sequence[Document]:
+        """Rerank candidate Documents via Amazon Bedrock Rerank 1.0 and filter by threshold."""
+        del callbacks
+        if not documents:
             return []
 
-        pairs = [(query, c.content) for c in candidates]
-        scores = await asyncio.to_thread(self._predict_sync, pairs)
+        assert self.reranker is not None
+        capped = list(documents[:MAX_BEDROCK_RERANK_DOCS])
+        try:
+            ranked = self.reranker.rerank(
+                documents=capped,
+                query=query,
+                top_n=self.top_n,
+            )
+        except (ClientError, BotoCoreError) as exc:
+            raise bedrock_rerank_error_to_unavailable(exc, self.model_arn) from exc
 
-        scored: list[RetrievedChunk] = []
-        for candidate, score in zip(candidates, scores, strict=True):
-            candidate.rerank_score = score
-            if score >= score_threshold:
-                scored.append(candidate)
+        scored: list[Document] = []
+        for item in ranked:
+            idx = int(item["index"])
+            score = float(item["relevance_score"])
+            if score >= self.score_threshold:
+                orig = capped[idx]
+                meta = dict(orig.metadata)
+                meta["rerank_score"] = score
+                meta["relevance_score"] = score
+                scored.append(Document(page_content=orig.page_content, metadata=meta))
 
-        scored.sort(key=lambda c: c.rerank_score or 0.0, reverse=True)
-        return scored[:top_k]
+        scored.sort(key=lambda d: float(d.metadata.get("rerank_score", 0.0)), reverse=True)
+        return scored[: self.top_n]

@@ -22,6 +22,25 @@ from rag.workflows.state import RAGState
 
 logger = logging.getLogger(__name__)
 
+# Amazon Nova Micro (us-west-2): $0.035 / 1M input tokens, $0.14 / 1M output tokens
+# Amazon Rerank 1.0 (us-west-2): $1.00 / 1,000 queries (up to 100 chunks = 1 query)
+_NOVA_MICRO_INPUT_USD_PER_TOKEN = 0.035 / 1_000_000
+_NOVA_MICRO_OUTPUT_USD_PER_TOKEN = 0.14 / 1_000_000
+_BEDROCK_RERANK_USD_PER_QUERY = 1.00 / 1_000
+
+
+def estimate_query_cost_usd(
+    *,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    rerank_called: bool,
+) -> float:
+    """Estimate per-query AWS Bedrock USD cost from token counts and rerank invocation."""
+    in_cost = max(0, prompt_tokens or 0) * _NOVA_MICRO_INPUT_USD_PER_TOKEN
+    out_cost = max(0, completion_tokens or 0) * _NOVA_MICRO_OUTPUT_USD_PER_TOKEN
+    rerank_cost = _BEDROCK_RERANK_USD_PER_QUERY if rerank_called else 0.0
+    return round(in_cost + out_cost + rerank_cost, 6)
+
 
 class ChatService:
     def __init__(
@@ -167,7 +186,10 @@ class ChatService:
         final_state = await self._workflow.ainvoke(state)
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
-        retrieved_ids = [c.chunk_id for c in (final_state.get("chunks") or [])]
+        retrieved_ids = [
+            str(d.metadata.get("chunk_id") or d.metadata.get("_id") or "")
+            for d in (final_state.get("documents") or [])
+        ]
         assistant_msg = await self._chat.add_message(
             session_id=chat_session.id,
             role=MessageRole.ASSISTANT,
@@ -181,6 +203,12 @@ class ChatService:
         )
         chat_session.updated_at = datetime.now(UTC)
         await self._session.commit()
+        node_timings = final_state.get("node_timings") or {}
+        estimated_cost_usd = estimate_query_cost_usd(
+            prompt_tokens=assistant_msg.prompt_tokens,
+            completion_tokens=assistant_msg.completion_tokens,
+            rerank_called="rerank" in node_timings,
+        )
         logger.info(
             "RAG chat turn completed",
             extra={
@@ -191,7 +219,8 @@ class ChatService:
                 "citations_count": len(assistant_msg.citations or []),
                 "prompt_tokens": assistant_msg.prompt_tokens,
                 "completion_tokens": assistant_msg.completion_tokens,
-                "node_timings_ms": final_state.get("node_timings") or {},
+                "estimated_cost_usd": estimated_cost_usd,
+                "node_timings_ms": node_timings,
             },
         )
         return assistant_msg
@@ -217,7 +246,10 @@ class ChatService:
                 yield f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
             elif event_type == "final":
                 latency_ms = int((time.perf_counter() - t0) * 1000)
-                retrieved_ids = [c.chunk_id for c in (payload.get("chunks") or [])]
+                retrieved_ids = [
+                    str(d.metadata.get("chunk_id") or d.metadata.get("_id") or "")
+                    for d in (payload.get("documents") or [])
+                ]
                 assistant_msg = await self._chat.add_message(
                     session_id=chat_session.id,
                     role=MessageRole.ASSISTANT,
@@ -231,6 +263,12 @@ class ChatService:
                 )
                 chat_session.updated_at = datetime.now(UTC)
                 await self._session.commit()
+                node_timings = payload.get("node_timings") or {}
+                estimated_cost_usd = estimate_query_cost_usd(
+                    prompt_tokens=assistant_msg.prompt_tokens,
+                    completion_tokens=assistant_msg.completion_tokens,
+                    rerank_called="rerank" in node_timings,
+                )
                 logger.info(
                     "RAG chat turn completed",
                     extra={
@@ -241,7 +279,8 @@ class ChatService:
                         "citations_count": len(assistant_msg.citations or []),
                         "prompt_tokens": assistant_msg.prompt_tokens,
                         "completion_tokens": assistant_msg.completion_tokens,
-                        "node_timings_ms": payload.get("node_timings") or {},
+                        "estimated_cost_usd": estimated_cost_usd,
+                        "node_timings_ms": node_timings,
                     },
                 )
 
@@ -251,6 +290,7 @@ class ChatService:
                     "rewritten_query": assistant_msg.rewritten_query,
                     "citations": assistant_msg.citations or [],
                     "latency_ms": latency_ms,
+                    "estimated_cost_usd": estimated_cost_usd,
                 }
                 yield f"event: citations\ndata: {json.dumps(final_event, ensure_ascii=False)}\n\n"
 
