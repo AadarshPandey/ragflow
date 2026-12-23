@@ -164,6 +164,19 @@ jobs:
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2
 
+      - name: Free Runner Disk Space for ML Container Builds
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift
+          docker system prune -af
+          df -h
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -186,7 +199,12 @@ jobs:
           push: true
           tags: ${{ steps.ecr.outputs.api_repo }}:${{ steps.ecr.outputs.image_tag }}
           cache-from: type=gha,scope=api
-          cache-to: type=gha,mode=max,scope=api
+          cache-to: type=gha,mode=min,scope=api
+
+      - name: Prune Docker Buildx Cache (After API Build)
+        run: |
+          docker buildx prune --all --force
+          df -h
 
       - name: Build & Push Worker Image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -197,7 +215,12 @@ jobs:
           push: true
           tags: ${{ steps.ecr.outputs.worker_repo }}:${{ steps.ecr.outputs.image_tag }}
           cache-from: type=gha,scope=worker
-          cache-to: type=gha,mode=max,scope=worker
+          cache-to: type=gha,mode=min,scope=worker
+
+      - name: Prune Docker Buildx Cache (After Worker Build)
+        run: |
+          docker buildx prune --all --force
+          df -h
 
       - name: Build & Push Frontend Image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -208,7 +231,7 @@ jobs:
           push: true
           tags: ${{ steps.ecr.outputs.frontend_repo }}:${{ steps.ecr.outputs.image_tag }}
           cache-from: type=gha,scope=frontend
-          cache-to: type=gha,mode=max,scope=frontend
+          cache-to: type=gha,mode=min,scope=frontend
 
       - name: Terraform Plan
         working-directory: infrastructure/terraform
