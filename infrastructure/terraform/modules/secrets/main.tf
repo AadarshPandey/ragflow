@@ -50,4 +50,7 @@ resource "aws_secretsmanager_secret_version" "app_secrets" {
   }
 }
 
-output "app_secrets_arn" { value = aws_secretsmanager_secret.app_secrets.arn }
+output "app_secrets_arn" {
+  value      = aws_secretsmanager_secret.app_secrets.arn
+  depends_on = [aws_secretsmanager_secret_version.app_secrets]
+}

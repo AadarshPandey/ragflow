@@ -50,4 +50,7 @@ resource "aws_secretsmanager_secret_version" "database_url" {
 }
 
 output "db_endpoint" { value = aws_db_instance.postgres.endpoint }
-output "database_url_secret_arn" { value = aws_secretsmanager_secret.database_url.arn }
+output "database_url_secret_arn" {
+  value      = aws_secretsmanager_secret.database_url.arn
+  depends_on = [aws_secretsmanager_secret_version.database_url]
+}
