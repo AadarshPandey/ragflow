@@ -1,5 +1,5 @@
 # ==============================================================================
-# Root Terraform Composition — RAG Platform (All-in AWS + INR 100 Cap)
+# Root Terraform Composition — RAG Platform (AWS + Managed Qdrant Cloud, $1.15 Budget Cap)
 # ==============================================================================
 
 locals {

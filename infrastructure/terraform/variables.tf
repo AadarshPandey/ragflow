@@ -17,7 +17,7 @@ variable "aws_region" {
 }
 
 variable "budget_limit_usd" {
-  description = "Monthly AWS Budgets alert cap in USD ($1.15 USD ~= INR 100)."
+  description = "Monthly AWS Budgets alert cap in USD (default $1.15 for ephemeral <= 3-hour sessions)."
   type        = number
   default     = 1.15
 }

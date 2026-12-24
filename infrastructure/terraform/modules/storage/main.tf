@@ -1,5 +1,5 @@
 # ==============================================================================
-# Storage Module: Private S3 Documents/Eval Bucket + ECR Repositories
+# Storage Module: Private S3 Documents Bucket + ECR Repositories
 # ==============================================================================
 
 variable "name_prefix" { type = string }

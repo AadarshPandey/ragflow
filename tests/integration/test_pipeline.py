@@ -35,7 +35,11 @@ async def test_live_qdrant_and_postgres_hybrid_rerank_pipeline() -> None:
     store = RAGVectorStore(
         settings,
         embeddings=embeddings,
-        client=QdrantClient(url=settings.qdrant_url),
+        client=QdrantClient(
+            url=settings.qdrant_url,
+            api_key=settings.qdrant_api_key,
+            check_compatibility=False,
+        ),
     )
     await store.ensure_collection()
 
@@ -63,7 +67,7 @@ async def test_live_qdrant_and_postgres_hybrid_rerank_pipeline() -> None:
         kb_ids=[kb_id],
         candidate_k=50,
         top_k=5,
-        score_threshold=0.2,
+        score_threshold=settings.score_threshold,
     )
     assert len(res.chunks) >= 1
     assert "CloudWatch" in res.chunks[0].content

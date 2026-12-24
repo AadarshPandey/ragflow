@@ -124,7 +124,7 @@ resource "aws_security_group" "ecs_api" {
     from_port       = 8000
     to_port         = 8000
     protocol        = "tcp"
-    security_groups = [aws_security_group.alb.id, aws_security_group.ecs_frontend.id]
+    security_groups = [aws_security_group.alb.id]
   }
 
   egress {

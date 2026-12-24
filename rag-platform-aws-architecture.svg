@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg id="diagram-svg" class="w-full h-full cursor-grab active:cursor-grabbing" viewBox="0 0 1620 1020" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+<svg id="diagram-svg" viewBox="0 0 1620 1020" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
       <style>
         text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
         .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
@@ -114,80 +114,80 @@
 
           <!-- Cost Box -->
           <rect x="1184" y="932" width="396" height="50" rx="8" fill="#064e3b" fill-opacity="0.45" stroke="#10b981" stroke-width="1.2"/>
-          <text x="1198" y="953" font-size="11.5" font-weight="700" fill="#6ee7b7">Est. Session Cost: ~₹44–₹58 / 3-hr Interview Session</text>
-          <text x="1198" y="971" font-size="9.6" fill="#a7f3d0">Budget Cap: $1.15 (~₹100) • On-Demand API/FE • Spot Worker • Qdrant Free ($0)</text>
+          <text x="1198" y="953" font-size="11.5" font-weight="700" fill="#6ee7b7">Est. Session Cost: ~$0.51–$0.67 / 3-hr Demo Session</text>
+          <text x="1198" y="971" font-size="9.6" fill="#a7f3d0">Budget Cap: $1.15 • On-Demand API/FE • Spot Worker • Qdrant Free ($0)</text>
         </g>
 
         <!-- ==================== FLOW EDGES (Clean Non-Overlapping Gutters) ==================== -->
         <g id="edges-layer" fill="none">
           <!-- FLOW 1 (#38bdf8): User Session, Upload, Download & Delete -->
-          <path class="flow-edge" data-flows="f1" d="M 240 200 L 316 200 L 316 102 L 606 102" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
-          <path class="flow-edge" data-flows="f1" d="M 656 124 L 656 142 L 420 142 L 420 228" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
+          <path d="M 240 200 L 316 200 L 316 102 L 606 102" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
+          <path d="M 656 124 L 656 142 L 420 142 L 420 228" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
           <!-- ALB -> Streamlit Frontend (:8501) -->
-          <path class="flow-edge" data-flows="f1" d="M 504 268 L 540 268" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
+          <path d="M 504 268 L 540 268" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
           <!-- Frontend -> ALB (/api/v1) -->
-          <path class="flow-edge" data-flows="f1" d="M 544 246 L 508 246" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+          <path d="M 544 246 L 508 246" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
           <!-- ALB -> FastAPI Backend (:8000) — routed cleanly BELOW ALB & left of API with visible arrowhead -->
-          <path class="flow-edge" data-flows="f1" d="M 418 322 L 418 362 L 540 362" stroke="#38bdf8" stroke-width="2.1" marker-end="url(#arr-blue)"/>
+          <path d="M 418 322 L 418 362 L 540 362" stroke="#38bdf8" stroke-width="2.1" marker-end="url(#arr-blue)"/>
           <!-- API -> RDS (Metadata/Auth) -->
-          <path class="flow-edge" data-flows="f1" d="M 594 400 L 594 580" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
+          <path d="M 594 400 L 594 580" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-blue)"/>
           <!-- API -> S3 Gateway Endpoint -> S3 Docs -->
-          <path class="flow-edge" data-flows="f1" d="M 860 368 L 1002 368 L 1002 580" stroke="#38bdf8" stroke-width="1.9" marker-end="url(#arr-blue)"/>
-          <path class="flow-edge" data-flows="f1" d="M 1094 624 L 1146 624 L 1146 116 L 1186 116" stroke="#38bdf8" stroke-width="1.9" marker-end="url(#arr-blue)"/>
+          <path d="M 860 368 L 1002 368 L 1002 580" stroke="#38bdf8" stroke-width="1.9" marker-end="url(#arr-blue)"/>
+          <path d="M 1094 624 L 1146 624 L 1146 116 L 1186 116" stroke="#38bdf8" stroke-width="1.9" marker-end="url(#arr-blue)"/>
           <!-- API -> SQS FIFO (IngestionRequested) -->
-          <path class="flow-edge" data-flows="f1" d="M 860 342 L 1138 342 L 1138 294 L 1186 294" stroke="#38bdf8" stroke-width="1.9" marker-end="url(#arr-blue)"/>
+          <path d="M 860 342 L 1138 342 L 1138 294 L 1186 294" stroke="#38bdf8" stroke-width="1.9" marker-end="url(#arr-blue)"/>
           <!-- API -> Qdrant Cloud (Delete vectors, TLS :6333) -->
-          <path class="flow-edge" data-flows="f1" d="M 860 355 L 1100 355 L 1100 652 L 1186 652" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+          <path d="M 860 355 L 1100 355 L 1100 652 L 1186 652" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
 
           <!-- FLOW 2 (#c084fc): Async Ingestion & Auto-Scaling -->
           <!-- SQS FIFO metrics -> CloudWatch Alarms (outer right gutter) -->
-          <path class="flow-edge" data-flows="f2" d="M 1576 294 L 1602 294 L 1602 760 L 444 760 L 444 826" stroke="#c084fc" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-purple)"/>
+          <path d="M 1576 294 L 1602 294 L 1602 760 L 444 760 L 444 826" stroke="#c084fc" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-purple)"/>
           <!-- CloudWatch Alarms -> Application Auto Scaling -->
-          <path class="flow-edge" data-flows="f2" d="M 544 899 L 562 899" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
+          <path d="M 544 899 L 562 899" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
           <!-- Application Auto Scaling -> Ingestion Worker -->
-          <path class="flow-edge" data-flows="f2" d="M 702 830 L 702 500" stroke="#c084fc" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-purple)"/>
+          <path d="M 702 830 L 702 500" stroke="#c084fc" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arr-purple)"/>
           <!-- SQS -> Worker (Long-poll) -->
-          <path class="flow-edge" data-flows="f2" d="M 1190 310 L 1126 310 L 1126 456 L 864 456" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
+          <path d="M 1190 310 L 1126 310 L 1126 456 L 864 456" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
           <!-- Worker -> S3 Gateway Endpoint -->
-          <path class="flow-edge" data-flows="f2" d="M 860 472 L 976 472 L 976 580" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
+          <path d="M 860 472 L 976 472 L 976 580" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
           <!-- Worker -> Qdrant Cloud (Upsert vectors, TLS :6333) -->
-          <path class="flow-edge" data-flows="f2" d="M 860 442 L 1112 442 L 1112 684 L 1186 684" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
+          <path d="M 860 442 L 1112 442 L 1112 684 L 1186 684" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
           <!-- Worker -> RDS (Indexed status + heartbeats) -->
-          <path class="flow-edge" data-flows="f2" d="M 656 496 L 656 580" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
+          <path d="M 656 496 L 656 580" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-purple)"/>
 
           <!-- FLOW 3 (#fb923c): Hybrid RAG QA & SSE Streaming -->
           <!-- End User -> IGW -> ALB (SSE Chat enters via IGW, arrowhead at ALB left edge) -->
-          <path class="flow-edge" data-flows="f3" d="M 240 218 L 304 218 L 304 86 L 606 86" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-orange)"/>
-          <path class="flow-edge" data-flows="f3" d="M 610 116 L 324 116 L 324 278 L 328 278" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-orange)"/>
+          <path d="M 240 218 L 304 218 L 304 86 L 606 86" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-orange)"/>
+          <path d="M 610 116 L 324 116 L 324 278 L 328 278" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-orange)"/>
           <!-- API -> Qdrant Cloud (Hybrid dense+sparse, TLS :6333) -->
-          <path class="flow-edge" data-flows="f3" d="M 860 328 L 1106 328 L 1106 668 L 1186 668" stroke="#fb923c" stroke-width="2.1" marker-end="url(#arr-orange)"/>
+          <path d="M 860 328 L 1106 328 L 1106 668 L 1186 668" stroke="#fb923c" stroke-width="2.1" marker-end="url(#arr-orange)"/>
           <!-- API -> Bedrock Runtime (Converse / ConverseStream) -->
-          <path class="flow-edge" data-flows="f3" d="M 860 384 L 1142 384 L 1142 396 L 1186 396" stroke="#fb923c" stroke-width="2.1" marker-end="url(#arr-orange)"/>
+          <path d="M 860 384 L 1142 384 L 1142 396 L 1186 396" stroke="#fb923c" stroke-width="2.1" marker-end="url(#arr-orange)"/>
 
           <!-- FLOW 4 (#4ade80): CI/CD & Terraform OIDC -->
           <!-- GitHub Actions -> IAM OIDC -->
-          <path class="flow-edge" data-flows="f4" d="M 142 504 L 142 826" stroke="#4ade80" stroke-width="2" marker-end="url(#arr-green)"/>
+          <path d="M 142 504 L 142 826" stroke="#4ade80" stroke-width="2" marker-end="url(#arr-green)"/>
           <!-- GitHub Actions -> S3 Terraform State -->
-          <path class="flow-edge" data-flows="f4" d="M 240 448 L 274 448 L 274 756 L 1156 756 L 1156 206 L 1186 206" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-green)"/>
+          <path d="M 240 448 L 274 448 L 274 756 L 1156 756 L 1156 206 L 1186 206" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-green)"/>
           <!-- GitHub Actions -> ECR (Docker push) -->
-          <path class="flow-edge" data-flows="f4" d="M 240 468 L 264 468 L 264 766 L 1162 766 L 1162 498 L 1186 498" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-green)"/>
+          <path d="M 240 468 L 264 468 L 264 766 L 1162 766 L 1162 498 L 1186 498" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-green)"/>
 
           <!-- INFRA (#94a3b8 dashed): Secrets, ECR Pull, CloudWatch Logs & Alarms -->
           <!-- ECS Cluster -> ECR (ecs-execution pull) -->
-          <path class="flow-edge" data-flows="infra" d="M 880 484 L 1186 484" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
+          <path d="M 880 484 L 1186 484" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
           <!-- ECS Cluster -> Secrets Manager (database-url + app-secrets) -->
-          <path class="flow-edge" data-flows="infra" d="M 880 500 L 1118 500 L 1118 566 L 1186 566" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
+          <path d="M 880 500 L 1118 500 L 1118 566 L 1186 566" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
           <!-- ECS -> CloudWatch Logs -->
-          <path class="flow-edge" data-flows="infra" d="M 552 496 L 552 742 L 420 742 L 420 826" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
+          <path d="M 552 496 L 552 742 L 420 742 L 420 826" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
           <!-- CloudWatch -> SNS / Budgets (routed along bottom gutter of Zone 4) -->
-          <path class="flow-edge" data-flows="infra" d="M 425 968 L 425 986 L 980 986 L 980 972" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
+          <path d="M 425 968 L 425 986 L 980 986 L 980 972" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-gray)"/>
         </g>
 
         <!-- ==================== NODES (Dark Elevated Cards) ==================== -->
 
         <!-- 1. LEFT ZONE NODES -->
-        <g class="arch-node" data-node="user" transform="translate(44, 160)">
-          <rect class="node-card" width="196" height="92" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(44, 160)">
+          <rect width="196" height="92" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="16" width="38" height="38" rx="8" fill="#0c4a6e" stroke="#38bdf8" stroke-opacity="0.5"/>
           <svg x="19" y="23" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="1.8">
             <circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" stroke-linecap="round"/>
@@ -197,8 +197,8 @@
           <text x="12" y="76" font-size="9.5" fill="#cbd5e1" class="font-mono">UI • SSE Chat • Presigned DL</text>
         </g>
 
-        <g class="arch-node" data-node="github" transform="translate(44, 404)">
-          <rect class="node-card" width="196" height="100" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(44, 404)">
+          <rect width="196" height="100" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="16" width="38" height="38" rx="8" fill="#064e3b" stroke="#4ade80" stroke-opacity="0.5"/>
           <svg x="19" y="23" width="24" height="24" viewBox="0 0 24 24" fill="#f8fafc">
             <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
@@ -210,8 +210,8 @@
         </g>
 
         <!-- 2. CENTER ZONE (VPC) NODES -->
-        <g class="arch-node" data-node="igw" transform="translate(610, 74)">
-          <rect class="node-card" width="184" height="50" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(610, 74)">
+          <rect width="184" height="50" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="10" y="9" width="32" height="32" rx="6" fill="#0284c7"/>
           <svg x="16" y="15" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 010 18M12 3a15 15 0 000 18"/>
@@ -220,8 +220,8 @@
           <text x="50" y="38" font-size="9.5" fill="#7dd3fc" class="font-mono">0.0.0.0/0 → IGW</text>
         </g>
 
-        <g class="arch-node" data-node="alb" transform="translate(332, 232)">
-          <rect class="node-card" width="172" height="90" rx="10" fill="#1e293b" stroke="#c084fc" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(332, 232)">
+          <rect width="172" height="90" rx="10" fill="#1e293b" stroke="#c084fc" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="10" y="12" width="36" height="36" rx="8" fill="#7c3aed"/>
           <svg x="16" y="18" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <rect x="3" y="4" width="6" height="6" rx="1"/><rect x="15" y="4" width="6" height="6" rx="1"/>
@@ -233,8 +233,8 @@
           <text x="10" y="79" font-size="9.2" fill="#cbd5e1" class="font-mono">/api/* → :8000 (300s)</text>
         </g>
 
-        <g class="arch-node" data-node="frontend" transform="translate(544, 224)">
-          <rect class="node-card" width="316" height="84" rx="10" fill="#1e293b" stroke="#fb923c" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(544, 224)">
+          <rect width="316" height="84" rx="10" fill="#1e293b" stroke="#fb923c" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="38" height="38" rx="8" fill="#ea580c"/>
           <svg x="19" y="21" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 20h10M12 18v2"/>
@@ -245,8 +245,8 @@
           <text x="12" y="68" font-size="9.3" fill="#cbd5e1">Pages: Knowledge Bases • Documents • Chat (SSE) • Admin</text>
         </g>
 
-        <g class="arch-node" data-node="api" transform="translate(544, 324)">
-          <rect class="node-card" width="316" height="76" rx="10" fill="#1e293b" stroke="#fb923c" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(544, 324)">
+          <rect width="316" height="76" rx="10" fill="#1e293b" stroke="#fb923c" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="12" width="38" height="38" rx="8" fill="#ea580c"/>
           <svg x="19" y="19" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" stroke-linejoin="round"/>
@@ -257,8 +257,8 @@
           <text x="12" y="64" font-size="9.1" fill="#cbd5e1" class="font-mono">BGE-small • BM25 (50) • LangGraph • Reaper (60s)</text>
         </g>
 
-        <g class="arch-node" data-node="worker" transform="translate(544, 416)">
-          <rect class="node-card" width="316" height="80" rx="10" fill="#1e293b" stroke="#c084fc" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(544, 416)">
+          <rect width="316" height="80" rx="10" fill="#1e293b" stroke="#c084fc" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="38" height="38" rx="8" fill="#7c3aed"/>
           <svg x="19" y="21" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>
@@ -269,8 +269,8 @@
           <text x="12" y="67" font-size="9.3" fill="#cbd5e1" class="font-mono">Docling OCR/Tables • HybridChunker • BGE + BM25</text>
         </g>
 
-        <g class="arch-node" data-node="rds" transform="translate(468, 584)">
-          <rect class="node-card" width="246" height="114" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" filter="url(#card-shadow)"/>
+        <g transform="translate(468, 584)">
+          <rect width="246" height="114" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="38" height="38" rx="8" fill="#2563eb"/>
           <svg x="19" y="21" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>
@@ -282,8 +282,8 @@
           <text x="12" y="100" font-size="9.3" fill="#7dd3fc" class="font-mono">7 tables (users, kbs, docs, chat...)</text>
         </g>
 
-        <g class="arch-node" data-node="vpce" transform="translate(888, 584)">
-          <rect class="node-card" width="206" height="80" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(888, 584)">
+          <rect width="206" height="80" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="10" y="12" width="34" height="34" rx="8" fill="#16a34a"/>
           <svg x="16" y="18" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
@@ -294,8 +294,8 @@
         </g>
 
         <!-- 3. RIGHT ZONE (MANAGED / SERVERLESS) NODES -->
-        <g class="arch-node" data-node="s3docs" transform="translate(1190, 76)">
-          <rect class="node-card" width="386" height="80" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(1190, 76)">
+          <rect width="386" height="80" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="38" height="38" rx="8" fill="#16a34a"/>
           <svg x="19" y="21" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M4 6l1.5 14h13L20 6H4z"/><path d="M4 6c0-1.66 3.58-3 8-3s8 1.34 8 3"/>
@@ -305,8 +305,8 @@
           <text x="12" y="67" font-size="9.2" fill="#cbd5e1" class="font-mono">SSE-S3 • Versioned • original/, processed/docling.json</text>
         </g>
 
-        <g class="arch-node" data-node="s3tf" transform="translate(1190, 170)">
-          <rect class="node-card" width="386" height="72" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(1190, 170)">
+          <rect width="386" height="72" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="12" width="36" height="36" rx="8" fill="#059669"/>
           <svg x="18" y="18" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M4 6l1.5 14h13L20 6H4z"/><rect x="9" y="11" width="6" height="5" rx="1"/>
@@ -316,8 +316,8 @@
           <text x="12" y="62" font-size="9.2" fill="#cbd5e1" class="font-mono">Native S3 use_lockfile = true (Zero DynamoDB) • TLS-only</text>
         </g>
 
-        <g class="arch-node" data-node="sqs" transform="translate(1190, 256)">
-          <rect class="node-card" width="386" height="76" rx="10" fill="#1e293b" stroke="#f472b6" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(1190, 256)">
+          <rect width="386" height="76" rx="10" fill="#1e293b" stroke="#f472b6" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="38" height="38" rx="8" fill="#db2777"/>
           <svg x="19" y="21" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h2M7 14h6M13 10h4"/>
@@ -327,19 +327,19 @@
           <text x="12" y="65" font-size="9.2" fill="#cbd5e1" class="font-mono">GroupId=doc_id • maxReceiveCount=3 • Vis=120s • Wait=20s</text>
         </g>
 
-        <g class="arch-node selected" data-node="bedrock" transform="translate(1190, 348)">
-          <rect class="node-card" width="386" height="84" rx="10" fill="#1e293b" stroke="#2dd4bf" stroke-width="1.6" filter="url(#card-shadow)"/>
+        <g transform="translate(1190, 348)">
+          <rect width="386" height="84" rx="10" fill="#1e293b" stroke="#2dd4bf" stroke-width="1.6" filter="url(#card-shadow)"/>
           <rect x="12" y="16" width="38" height="38" rx="8" fill="#0d9488"/>
           <svg x="19" y="23" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9">
             <path d="M12 2a7 7 0 017 7c0 2.5-1.3 4.7-3.3 6l-.7 3H9l-.7-3A7 7 0 0112 2z"/><path d="M9 21h6"/>
           </svg>
           <text x="60" y="30" font-size="12" font-weight="700" fill="#f8fafc">Amazon Bedrock (LLM + Rerank)</text>
           <text x="60" y="45" font-size="9.2" fill="#5eead4" class="font-mono">nova-micro + amazon.rerank-v1:0 (us-west-2)</text>
-          <text x="12" y="69" font-size="9.2" fill="#cbd5e1" class="font-mono">Serverless SigV4 • Converse + ConverseStream • 128K ctx</text>
+          <text x="12" y="69" font-size="9.2" fill="#cbd5e1" class="font-mono">Serverless SigV4 • Converse / Stream + Rerank • 128K ctx</text>
         </g>
 
-        <g class="arch-node" data-node="ecr" transform="translate(1190, 448)">
-          <rect class="node-card" width="386" height="74" rx="10" fill="#1e293b" stroke="#fb923c" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(1190, 448)">
+          <rect width="386" height="74" rx="10" fill="#1e293b" stroke="#fb923c" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="12" width="36" height="36" rx="8" fill="#ea580c"/>
           <svg x="18" y="18" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/>
@@ -349,8 +349,8 @@
           <text x="12" y="62" font-size="9.2" fill="#cbd5e1" class="font-mono">scan-on-push • keep last 3 images • force_delete = true</text>
         </g>
 
-        <g class="arch-node" data-node="secrets" transform="translate(1190, 538)">
-          <rect class="node-card" width="386" height="74" rx="10" fill="#1e293b" stroke="#f87171" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(1190, 538)">
+          <rect width="386" height="74" rx="10" fill="#1e293b" stroke="#f87171" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="12" width="36" height="36" rx="8" fill="#dc2626"/>
           <svg x="18" y="18" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 018 0v4"/>
@@ -360,8 +360,8 @@
           <text x="12" y="62" font-size="9.2" fill="#cbd5e1" class="font-mono">recovery_window = 0 • jwt, admin, qdrant key (write-only)</text>
         </g>
 
-        <g class="arch-node" data-node="qdrant" transform="translate(1190, 628)">
-          <rect class="node-card" width="386" height="78" rx="10" fill="#1e293b" stroke="#fb7185" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(1190, 628)">
+          <rect width="386" height="78" rx="10" fill="#1e293b" stroke="#fb7185" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="36" height="36" rx="8" fill="#e11d48"/>
           <svg x="18" y="20" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/><circle cx="12" cy="12" r="3"/>
@@ -372,8 +372,8 @@
         </g>
 
         <!-- 4. BOTTOM ZONE (IAM, OBSERVABILITY & COST GUARDRAILS) -->
-        <g class="arch-node" data-node="iam" transform="translate(44, 830)">
-          <rect class="node-card" width="240" height="138" rx="10" fill="#1e293b" stroke="#f87171" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(44, 830)">
+          <rect width="240" height="138" rx="10" fill="#1e293b" stroke="#f87171" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="34" height="34" rx="8" fill="#dc2626"/>
           <svg x="18" y="20" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/>
@@ -386,8 +386,8 @@
           <text x="12" y="121" font-size="9" fill="#cbd5e1" class="font-mono">4. worker-task (S3, SQS only)</text>
         </g>
 
-        <g class="arch-node" data-node="cloudwatch" transform="translate(306, 830)">
-          <rect class="node-card" width="238" height="138" rx="10" fill="#1e293b" stroke="#fbbf24" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(306, 830)">
+          <rect width="238" height="138" rx="10" fill="#1e293b" stroke="#fbbf24" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="34" height="34" rx="8" fill="#d97706"/>
           <svg x="18" y="20" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/>
@@ -401,8 +401,8 @@
           <text x="12" y="128" font-size="8.6" fill="#94a3b8" class="font-mono">• SQS ≥1 (+1) / Vis+InFlight≤0 (→0)</text>
         </g>
 
-        <g class="arch-node" data-node="autoscaling" transform="translate(566, 830)">
-          <rect class="node-card" width="256" height="138" rx="10" fill="#1e293b" stroke="#c084fc" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(566, 830)">
+          <rect width="256" height="138" rx="10" fill="#1e293b" stroke="#c084fc" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="34" height="34" rx="8" fill="#7c3aed"/>
           <svg x="18" y="20" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
@@ -414,14 +414,14 @@
           <text x="12" y="114" font-size="9" fill="#c084fc" class="font-mono">Protects long OCR • $0 when idle</text>
         </g>
 
-        <g class="arch-node" data-node="budgets" transform="translate(844, 830)">
-          <rect class="node-card" width="272" height="138" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
+        <g transform="translate(844, 830)">
+          <rect width="272" height="138" rx="10" fill="#1e293b" stroke="#4ade80" stroke-width="1.5" filter="url(#card-shadow)"/>
           <rect x="12" y="14" width="34" height="34" rx="8" fill="#059669"/>
           <svg x="18" y="20" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2">
             <path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/>
           </svg>
           <text x="54" y="29" font-size="12" font-weight="700" fill="#f8fafc">Amazon SNS + AWS Budgets</text>
-          <text x="54" y="43" font-size="9.2" fill="#6ee7b7" class="font-mono">Email Alerts • $1.15 (~₹100) Cap</text>
+          <text x="54" y="43" font-size="9.2" fill="#6ee7b7" class="font-mono">Email Alerts • $1.15 Budget Cap</text>
           <text x="12" y="72" font-size="9.3" fill="#cbd5e1">• SNS Email topic (alert_email)</text>
           <text x="12" y="90" font-size="9.3" fill="#cbd5e1">• Budget alerts: 50% / 80% / 100%</text>
           <text x="12" y="108" font-size="9.3" fill="#cbd5e1">• ENABLE_AWS_DEPLOY=false kill-switch</text>
@@ -431,44 +431,44 @@
         <!-- ==================== EDGE PILL LABELS (Rendered Last, Dark Translucent) ==================== -->
         <g id="edge-labels" font-size="9.5" font-weight="600">
           <!-- F1 Labels -->
-          <g class="edge-label" data-flows="f1">
+          <g>
             <rect x="444" y="91" width="60" height="17" rx="8.5" fill="#0f172a" stroke="#38bdf8" stroke-width="1"/>
             <text x="474" y="103" text-anchor="middle" fill="#38bdf8">:80 / :443</text>
           </g>
-          <g class="edge-label" data-flows="f1">
+          <g>
             <rect x="428" y="206" width="76" height="16" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1"/>
             <text x="466" y="217.5" text-anchor="middle" fill="#38bdf8" font-size="8.5">via ALB /api/v1</text>
           </g>
-          <g class="edge-label" data-flows="f1">
+          <g>
             <rect x="506" y="274" width="36" height="16" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1"/>
             <text x="524" y="285" text-anchor="middle" fill="#38bdf8" font-size="8.5">:8501</text>
           </g>
-          <g class="edge-label" data-flows="f1">
+          <g>
             <rect x="454" y="354" width="40" height="16" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1"/>
             <text x="474" y="365" text-anchor="middle" fill="#38bdf8" font-size="8.5">:8000</text>
           </g>
-          <g class="edge-label" data-flows="f1">
+          <g>
             <rect x="572" y="514" width="44" height="16" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-width="1"/>
             <text x="594" y="525" text-anchor="middle" fill="#38bdf8">:5432</text>
           </g>
           <!-- F2/F3 Labels -->
-          <g class="edge-label" data-flows="f2 f3">
+          <g>
             <rect x="1118" y="659" width="58" height="16" rx="8" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
             <text x="1147" y="670" text-anchor="middle" fill="#fb923c">TLS :6333</text>
           </g>
-          <g class="edge-label" data-flows="f3">
+          <g>
             <rect x="1036" y="375" width="66" height="16" rx="8" fill="#0f172a" stroke="#fb923c" stroke-width="1"/>
             <text x="1069" y="386" text-anchor="middle" fill="#fb923c">HTTPS 443</text>
           </g>
-          <g class="edge-label" data-flows="f4">
+          <g>
             <rect x="114" y="646" width="56" height="17" rx="8.5" fill="#0f172a" stroke="#4ade80" stroke-width="1"/>
             <text x="142" y="658" text-anchor="middle" fill="#4ade80">OIDC JWT</text>
           </g>
-          <g class="edge-label" data-flows="f2">
+          <g>
             <rect x="634" y="514" width="44" height="16" rx="8" fill="#0f172a" stroke="#c084fc" stroke-width="1"/>
             <text x="656" y="525" text-anchor="middle" fill="#c084fc">:5432</text>
           </g>
-          <g class="edge-label" data-flows="infra">
+          <g>
             <rect x="1034" y="466" width="62" height="16" rx="8" fill="#0f172a" stroke="#94a3b8" stroke-width="1"/>
             <text x="1065" y="477" text-anchor="middle" fill="#cbd5e1" font-size="8.5">pull images</text>
           </g>

@@ -510,7 +510,7 @@ async def run_retrieval_benchmark(
 
     # --- Run 2: Hybrid RRF (top 50) + Amazon Bedrock Rerank 1.0 (best 5) ---
     # Fetch unfiltered top-k rerank scores once, then apply threshold locally so we can
-    # evaluate both settings.score_threshold and a calibration sweep (0.20 / 0.35 / 0.50)
+    # evaluate both settings.score_threshold and a calibration sweep (0.05 / 0.20 / 0.35 / 0.50)
     # without multiplying Bedrock API calls.
     t_hyb = time.perf_counter()
     raw_hybrid_results: list[tuple[GoldenExample, list[RetrievedChunk]]] = []

@@ -49,7 +49,6 @@ resource "aws_secretsmanager_secret_version" "database_url" {
   secret_string = "postgresql+psycopg://${aws_db_instance.postgres.username}:${random_password.db_password.result}@${aws_db_instance.postgres.endpoint}/${aws_db_instance.postgres.db_name}"
 }
 
-output "db_endpoint" { value = aws_db_instance.postgres.endpoint }
 output "database_url_secret_arn" {
   value      = aws_secretsmanager_secret.database_url.arn
   depends_on = [aws_secretsmanager_secret_version.database_url]

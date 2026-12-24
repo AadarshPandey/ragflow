@@ -6,8 +6,8 @@ bedrock_model_id        = "us.amazon.nova-micro-v1:0"
 bedrock_rerank_model_id = "amazon.rerank-v1:0"
 # Optional: override if calling Bedrock in a different region than aws_region
 # bedrock_region    = "us-west-2"
-budget_limit_usd        = 1.15 # <= INR 100 (~$1.15 USD) for max 3-hour session
-# Managed Qdrant Cloud Free Cluster (rag-platform-demo, AWS us-west-2, v1.20.4)
+budget_limit_usd        = 1.15 # Monthly AWS Budgets alert cap ($1.15 USD) for ephemeral <= 3-hour sessions
+# Managed Qdrant Cloud Free Cluster endpoint (AWS us-west-2)
 qdrant_url              = "https://<cluster-id>.us-west-2-0.aws.cloud.qdrant.io:6333"
 # Prefer passing TF_VAR_qdrant_api_key via environment (or set only in git-ignored terraform.tfvars):
 # qdrant_api_key        = "<your-qdrant-cloud-api-key>"

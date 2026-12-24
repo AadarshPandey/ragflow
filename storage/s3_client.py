@@ -115,7 +115,7 @@ class S3StorageClient:
         return key
 
     async def put_json(self, key: str, payload: dict[str, Any]) -> str:
-        """Upload a JSON object (e.g., DoclingDocument JSON or eval report) to S3."""
+        """Upload a JSON object (e.g., processed DoclingDocument JSON) to S3."""
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         def _put() -> None:

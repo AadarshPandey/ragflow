@@ -270,7 +270,7 @@ async def test_worker_full_parse_chunk_embed_and_index_reaches_indexed() -> None
                 chunk_max_tokens=448,
                 retrieval_candidates=50,
                 retrieval_top_k=5,
-                score_threshold=0.35,
+                score_threshold=0.05,
             )
             doc_id = uuid.uuid4()
             s3_key = f"kb/{kb.id}/doc/{doc_id}/original/aws.md"
@@ -391,7 +391,7 @@ async def test_reranker_compressor_and_embeddings_factory_units() -> None:
             scored: list[dict[str, Any]] = []
             for idx, src in enumerate(sources):
                 text_val = src["inlineDocumentSource"]["textDocument"]["text"]
-                score = 0.91 if "target" in text_val else 0.12
+                score = 0.91 if "target" in text_val else 0.01
                 scored.append({"index": idx, "relevanceScore": score})
             scored.sort(key=lambda item: float(item["relevanceScore"]), reverse=True)
             return {"results": scored[:top_n]}
@@ -413,7 +413,7 @@ async def test_reranker_compressor_and_embeddings_factory_units() -> None:
         aws_region="us-west-2",
         reranker_model="amazon.rerank-v1:0",
         retrieval_top_k=5,
-        score_threshold=0.35,
+        score_threshold=0.05,
     )
     reranker = BedrockDocumentReranker.from_settings(settings, client=fake_client).with_overrides(
         top_n=2

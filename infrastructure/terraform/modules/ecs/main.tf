@@ -1,7 +1,7 @@
 # ==============================================================================
 # ECS Fargate Module: ALB + API (2vCPU/4GB On-Demand) + Frontend (On-Demand)
 # + Worker (2vCPU/8GB FARGATE_SPOT, SQS Auto-Scaled 0->N with in-flight guard)
-# Stays well under the INR 100 / 3-hr interview session budget cap.
+# Cost-tuned for ephemeral <= 3-hour demo sessions under the $1.15 USD budget cap.
 # ==============================================================================
 
 variable "name_prefix" { type = string }
@@ -173,7 +173,7 @@ resource "aws_iam_role_policy" "api_task" {
   })
 }
 
-# --- Least-Privilege Task IAM Role: Worker (S3 + SQS Consume/Visibility/Delete) ---
+# --- Least-Privilege Task IAM Role: Worker (S3 Get/Put + SQS Consume/Visibility/Delete + DLQ Poison Route) ---
 
 resource "aws_iam_role" "worker_task" {
   name_prefix = "${var.name_prefix}-worker-task-"
@@ -195,19 +195,22 @@ resource "aws_iam_role_policy" "worker_task" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"]
-        Resource = [var.s3_bucket_arn, "${var.s3_bucket_arn}/*"]
+        Action   = ["s3:GetObject", "s3:PutObject"]
+        Resource = ["${var.s3_bucket_arn}/*"]
       },
       {
         Effect = "Allow"
         Action = [
           "sqs:ReceiveMessage",
           "sqs:DeleteMessage",
-          "sqs:ChangeMessageVisibility",
-          "sqs:GetQueueAttributes",
-          "sqs:SendMessage"
+          "sqs:ChangeMessageVisibility"
         ]
-        Resource = [var.sqs_queue_arn, var.sqs_dlq_arn]
+        Resource = [var.sqs_queue_arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = [var.sqs_dlq_arn]
       }
     ]
   })
@@ -368,6 +371,7 @@ resource "aws_ecs_task_definition" "api" {
         { name = "RAG_BEDROCK_RERANK_REGION", value = var.bedrock_region },
         { name = "RAG_RETRIEVAL_CANDIDATES", value = "50" },
         { name = "RAG_RETRIEVAL_TOP_K", value = "5" },
+        { name = "RAG_SCORE_THRESHOLD", value = "0.05" },
         { name = "RAG_DB_POOL_SIZE", value = "5" },
         { name = "RAG_DB_MAX_OVERFLOW", value = "5" },
         { name = "RAG_ADMIN_EMAIL", value = var.admin_email },
@@ -677,6 +681,3 @@ resource "aws_cloudwatch_metric_alarm" "sqs_scale_in" {
 output "alb_dns_name" { value = aws_lb.this.dns_name }
 output "alb_arn_suffix" { value = aws_lb.this.arn_suffix }
 output "ecs_cluster_name" { value = aws_ecs_cluster.this.name }
-output "log_group_api" { value = aws_cloudwatch_log_group.api.name }
-output "log_group_worker" { value = aws_cloudwatch_log_group.worker.name }
-output "log_group_frontend" { value = aws_cloudwatch_log_group.frontend.name }

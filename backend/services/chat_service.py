@@ -232,7 +232,7 @@ class ChatService:
         question: str,
         metadata_filter: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
-        """Yield Server-Sent Events (token -> citations -> done) and persist final message."""
+        """Yield SSE events (status, token/error, citations) and persist the final message."""
         t0 = time.perf_counter()
         chat_session, state = await self._prepare_turn(user, session_id, question, metadata_filter)
         assert self._workflow is not None

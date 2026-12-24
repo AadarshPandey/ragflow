@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# AWS <= 3-Hour Session Manager (INR 100 Budget Guardrail)
+# AWS <= 3-Hour Session Manager ($1.15 USD Budget Guardrail)
 # Canonical Terraform lifecycle entrypoint:
 #   ./scripts/aws_session.sh bootstrap-ecr   # Create ECR repos first & push images
 #   ./scripts/aws_session.sh plan            # Preview Terraform execution plan
@@ -30,10 +30,10 @@ case "$cmd" in
     WORKER_REPO=$(terraform -chdir="$TF_DIR" output -json ecr_repository_urls | jq -r .worker)
     FRONTEND_REPO=$(terraform -chdir="$TF_DIR" output -json ecr_repository_urls | jq -r .frontend)
 
-    echo "[aws-session] Building & pushing images tagged '${IMAGE_TAG}'..."
-    docker build --network=host -f infrastructure/Dockerfile.api -t "${API_REPO}:${IMAGE_TAG}" .
-    docker build --network=host -f infrastructure/Dockerfile.worker -t "${WORKER_REPO}:${IMAGE_TAG}" .
-    docker build --network=host -f infrastructure/Dockerfile.frontend -t "${FRONTEND_REPO}:${IMAGE_TAG}" .
+    echo "[aws-session] Building & pushing linux/amd64 images tagged '${IMAGE_TAG}'..."
+    docker build --platform linux/amd64 --network=host -f infrastructure/Dockerfile.api -t "${API_REPO}:${IMAGE_TAG}" .
+    docker build --platform linux/amd64 --network=host -f infrastructure/Dockerfile.worker -t "${WORKER_REPO}:${IMAGE_TAG}" .
+    docker build --platform linux/amd64 --network=host -f infrastructure/Dockerfile.frontend -t "${FRONTEND_REPO}:${IMAGE_TAG}" .
 
     docker push "${API_REPO}:${IMAGE_TAG}"
     docker push "${WORKER_REPO}:${IMAGE_TAG}"
@@ -53,7 +53,7 @@ case "$cmd" in
     terraform -chdir="$TF_DIR" apply -var="image_tag=${IMAGE_TAG}"
     echo ""
     echo "==================================================================="
-    echo " REMINDER: Budget cap is INR 100 (~USD 1.15) for max 3 hours."
+    echo " REMINDER: Budget cap is $1.15 USD for max 3 hours."
     echo " Run './scripts/aws_session.sh down' immediately after your demo!"
     echo "==================================================================="
     terraform -chdir="$TF_DIR" output

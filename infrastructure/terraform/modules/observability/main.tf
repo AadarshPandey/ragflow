@@ -1,7 +1,7 @@
 # ==============================================================================
 # Observability & Cost Guardrails Module:
-# - CloudWatch Log Groups, Dashboard, SQS DLQ / OldestMessage / API 5xx Alarms
-# - AWS Budgets hard alert cap at $1.15 USD (~INR 100) for <= 3-hour runs
+# - CloudWatch Dashboard and SQS DLQ / OldestMessage / API 5xx Alarms
+# - AWS Budgets alert cap at $1.15 USD for ephemeral <= 3-hour sessions
 # ==============================================================================
 
 variable "name_prefix" { type = string }
@@ -109,7 +109,7 @@ resource "aws_cloudwatch_dashboard" "main" {
   })
 }
 
-# --- AWS Budgets Guardrail ($1.15 USD ~= INR 100 hard ceiling alert) ---
+# --- AWS Budgets Guardrail ($1.15 USD ceiling alert) ---
 
 resource "aws_budgets_budget" "cost_cap" {
   name         = "${var.name_prefix}-cost-cap"
@@ -131,4 +131,3 @@ resource "aws_budgets_budget" "cost_cap" {
 }
 
 output "budget_name" { value = aws_budgets_budget.cost_cap.name }
-output "alerts_topic_arn" { value = aws_sns_topic.alerts.arn }
