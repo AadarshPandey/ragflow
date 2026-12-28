@@ -193,6 +193,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if path.startswith(self._auth_prefix):
             scope = "auth"
         elif path.startswith(self._chat_prefix):
+            if request.method == "GET":
+                return await call_next(request)
             scope = "chat"
         else:
             return await call_next(request)

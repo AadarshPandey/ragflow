@@ -358,7 +358,17 @@ with tab_chat:
 
             @st.fragment(run_every="0.5s" if active_running else None)
             def _render_conversation() -> None:
-                messages = client.list_chat_messages(current_session_id)
+                cache = st.session_state.get("_chat_messages_cache")
+                if (
+                    active_running
+                    and isinstance(cache, tuple)
+                    and len(cache) == 2
+                    and cache[0] == current_session_id
+                ):
+                    messages = cache[1]
+                else:
+                    messages = client.list_chat_messages(current_session_id)
+                    st.session_state["_chat_messages_cache"] = (current_session_id, messages)
                 for msg in messages:
                     with st.chat_message(msg["role"]):
                         if msg["role"] == "assistant":
@@ -391,6 +401,7 @@ with tab_chat:
                 snap = cur_turn.snapshot()
                 if snap["done"] and not snap["error"]:
                     inflight.pop(current_session_id, None)
+                    st.session_state.pop("_chat_messages_cache", None)
                     st.rerun(scope="app")
                     return
 

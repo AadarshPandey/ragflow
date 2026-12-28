@@ -308,13 +308,17 @@ async def test_rate_limit_middleware_isolates_users_behind_streamlit_proxy() -> 
         data: dict[str, Any] = await request.json()
         return {"email": data["email"]}
 
+    @mini.get("/api/v1/chat/sessions/1/messages")
+    async def _list_chat_messages() -> list[dict[str, str]]:
+        return []
+
     @mini.post("/api/v1/chat/sessions/1/messages")
     async def _chat() -> dict[str, str]:
         return {"ok": "true"}
 
     streamlit_xff = {"X-Forwarded-For": "10.20.1.55"}
     async with AsyncClient(transport=ASGITransport(app=mini), base_url="http://test") as client:
-        # 1. /chat/* keyed by verified JWT sub: Alice hits 429, Bob still succeeds on same IP
+        # 1. /chat/* POST keyed by verified JWT sub; GET history reads do not consume LLM quota
         alice_h = {**streamlit_xff, "Authorization": f"Bearer {token_alice}"}
         bob_h = {**streamlit_xff, "Authorization": f"Bearer {token_bob}"}
         assert (
@@ -326,6 +330,9 @@ async def test_rate_limit_middleware_isolates_users_behind_streamlit_proxy() -> 
         assert (
             await client.post("/api/v1/chat/sessions/1/messages", headers=alice_h)
         ).status_code == 429
+        assert (
+            await client.get("/api/v1/chat/sessions/1/messages", headers=alice_h)
+        ).status_code == 200
         assert (
             await client.post("/api/v1/chat/sessions/1/messages", headers=bob_h)
         ).status_code == 200
