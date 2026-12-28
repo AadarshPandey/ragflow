@@ -20,7 +20,6 @@ _CHAT_STAGES: tuple[tuple[str, str], ...] = (
     ("retrieval", "Hybrid Search"),
     ("evidence_check", "Check Evidence"),
     ("rerank", "Bedrock Rerank"),
-    ("calculation_check", "Verify Math"),
     ("generation", "Generate Answer"),
 )
 

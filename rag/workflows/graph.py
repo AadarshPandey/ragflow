@@ -37,7 +37,6 @@ def build_rag_graph(
     builder.add_node("neighbor_expand", nodes.neighbor_expand)
     builder.add_node("no_context", nodes.no_context)
     builder.add_node("context_builder", nodes.context_builder)
-    builder.add_node("calculation_check", nodes.calculation_check)
     builder.add_node("answer_generation", nodes.answer_generation)
     builder.add_node("response_formatter", nodes.response_formatter)
 
@@ -73,8 +72,7 @@ def build_rag_graph(
     )
     builder.add_edge("neighbor_expand", "context_builder")
     builder.add_edge("no_context", END)
-    builder.add_edge("context_builder", "calculation_check")
-    builder.add_edge("calculation_check", "answer_generation")
+    builder.add_edge("context_builder", "answer_generation")
     builder.add_edge("answer_generation", "response_formatter")
     builder.add_edge("response_formatter", END)
     return builder.compile()

@@ -19,12 +19,8 @@ from langchain_core.messages import (
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from rag.time_tools import ClockOffsetHint
-
 _CITATION_RE = re.compile(r"\[(\d+)\]")
-_VERIFIED_TAG_CITATION_RE = re.compile(r"\[verified(?:_calculations)?\]", re.IGNORECASE)
 _UNTRUSTED_CLOSE_TAG_RE = re.compile(r"</\s*untrusted_context\s*>", re.IGNORECASE)
-_VERIFIED_CALC_CLOSE_TAG_RE = re.compile(r"</\s*verified_calculations\s*>", re.IGNORECASE)
 _QUESTION_MARK_BOUNDARY_RE = re.compile(r"\?(?:\s+|$)")
 _FENCED_CODE_BLOCK_RE = re.compile(r"(```[\s\S]*?```)")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([.,;:])")
@@ -132,14 +128,6 @@ Follow these strict epistemic and security rules:
      explicitly name the device or source, show the exact arithmetic (e.g., recorded time
      minus fast offset = actual time), and state explicitly whether the adjusted time
      occurred BEFORE or AFTER the reference event. Cite every supporting source.
-   - When a <verified_calculations> block is provided after Context, treat its computed
-     tool outputs as trusted data (distinct from <untrusted_context>) and use those figures
-     for all time arithmetic without recomputing them; still rely on Context to determine
-     which clocks or devices are accurate versus offset. Cite only numeric [n] source markers
-     (never write [verified_calculations] as a citation).
-   - When a verified time carries (-1 day) or (+1 day), state the actual calendar day in words
-     relative to the recorded day (e.g., recorded Friday 01:20 with (-1 day) -> Thursday 22:50).
-   - Never describe a figure as 'verified' unless it appears in <verified_calculations>.
 5. Strict entity and location attribution: NEVER infer or attach a location, room, owner, or
    attribute to an entity unless Context explicitly states it for that specific entity. For
    comparison or tracking questions, trace each entity across ALL Context blocks (initial
@@ -261,60 +249,18 @@ Rules:
 4. Never repeat a query that was already searched in "followup_query".
 5. Output ONLY raw JSON with no extra text."""
 
-CALCULATION_CHECK_SYSTEM = """You are a deterministic time-calculation helper for a RAG pipeline.
-Inspect the provided Context and Question to identify every clock, logger, camera, or device whose
-recorded timestamp must be adjusted for an offset, drift, or timezone difference, and which clocks
-or watches are stated as accurate.
-
-Rules:
-1. NEVER adjust a timestamp from a clock stated as accurate.
-2. Prefer `adjust_clock_reading` with a positive `offset_minutes` and exact `clock_behavior`:
-   - clock runs FAST by N minutes -> `clock_behavior="fast"`, `offset_minutes=N` (subtracts N)
-   - clock runs SLOW by N minutes -> `clock_behavior="slow"`, `offset_minutes=N` (adds N)
-   - clock timezone is ahead of local time by Hh Mm ->
-     `clock_behavior="ahead_of_local"`, `offset_minutes=H*60+M` (subtracts H*60+M)
-   - clock timezone is behind local time (local ahead by Hh Mm) ->
-     `clock_behavior="behind_local"`, `offset_minutes=H*60+M` (adds H*60+M)
-   Examples:
-   - Device set to a zone 2 hours 30 minutes ahead of local time, recorded 01:20 ->
-     `adjust_clock_reading("01:20", 150, "ahead_of_local")` -> 22:50 (-1 day).
-   - Device set to a zone 5 hours 30 minutes behind local time, recorded 16:44 ->
-     `adjust_clock_reading("16:44", 330, "behind_local")` -> 22:14.
-   - Device running 14 minutes fast, recorded 22:52 ->
-     `adjust_clock_reading("22:52", 14, "fast")` -> 22:38.
-   - Device running 9 minutes slow, recorded 21:58 ->
-     `adjust_clock_reading("21:58", 9, "slow")` -> 22:07.
-3. Follow any detected offset hints provided below strictly when choosing `clock_behavior`.
-4. A recorded time that crosses midnight must keep the day marker returned by the tool,
-   e.g. `(-1 day)` or `(+1 day)`.
-5. Call `adjust_clock_reading` (or `shift_clock_time`) for every timestamp that requires
-   adjustment, and then call `compare_clock_times` to compare the resulting actual local times
-   against any reference event time relevant to the Question.
-6. Do NOT answer the user's question. Once all needed tool calls have completed, reply ONLY with
-   "DONE"."""
-
 QA_PROMPT = ChatPromptTemplate.from_messages(
     [
         ("system", SYSTEM_GROUNDING_TEMPLATE),
         MessagesPlaceholder("history"),
         (
             "human",
-            "Context:\n{context}{verified_calculations_section}\n\n"
+            "Context:\n{context}\n\n"
             "Question: {question}\n\n"
             "Answer (remember to cite sources with [n] markers):",
         ),
     ]
-).partial(verified_calculations_section="")
-
-CALCULATION_CHECK_PROMPT = ChatPromptTemplate.from_messages(
-    [
-        ("system", CALCULATION_CHECK_SYSTEM),
-        (
-            "human",
-            "Context:\n{context}{offset_hints_section}\n\nQuestion: {question}",
-        ),
-    ]
-).partial(offset_hints_section="")
+)
 
 QUERY_PLANNER_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -517,33 +463,6 @@ def _sanitize_untrusted_body(text: str) -> str:
     return _UNTRUSTED_CLOSE_TAG_RE.sub("&lt;/untrusted_context&gt;", text.strip())
 
 
-def format_offset_hints_section(hints: Sequence[ClockOffsetHint]) -> str:
-    """Format deterministic clock-offset hints for the calculation_check prompt."""
-    if not hints:
-        return ""
-    lines = ["\n\nDetected clock/timezone offsets from Context (follow these directions):"]
-    for hint in hints:
-        direction_label = "AHEAD" if hint.reads == "ahead" else "BEHIND"
-        lines.append(
-            f'- "{hint.source_sentence}" -> recorded reading is {direction_label} by '
-            f'{hint.offset_minutes} min: use clock_behavior="{hint.preferred_behavior}"'
-        )
-    return "\n".join(lines)
-
-
-def format_verified_calculations_section(verified_calculations: str) -> str:
-    """Wrap tool-verified calculations in a sanitized <verified_calculations> XML block."""
-    cleaned = verified_calculations.strip()
-    if not cleaned:
-        return ""
-    safe_body = _VERIFIED_CALC_CLOSE_TAG_RE.sub("&lt;/verified_calculations&gt;", cleaned)
-    return (
-        "\n\nUse these tool-verified calculations for all time arithmetic; do not recompute "
-        "them. Still decide from Context which clock is accurate.\n"
-        f"<verified_calculations>\n{safe_body}\n</verified_calculations>"
-    )
-
-
 def _format_context_block(index: int, doc: Document) -> str:
     header = format_document_header(index, doc)
     body = _sanitize_untrusted_body(doc.page_content)
@@ -666,8 +585,7 @@ def format_citations(
             return f"[{n}]"
         return ""
 
-    cleaned_answer = _VERIFIED_TAG_CITATION_RE.sub("", answer)
-    cleaned_answer = _CITATION_RE.sub(_replace_marker, cleaned_answer)
+    cleaned_answer = _CITATION_RE.sub(_replace_marker, answer)
     cleaned_answer = _clean_citation_spacing(cleaned_answer)
 
     if cleaned_answer == not_found_message.strip():

@@ -12,7 +12,7 @@ A multi-tenant Retrieval-Augmented Generation platform with asynchronous documen
 - **Auth and isolation:** Argon2id, JWT, per-user knowledge bases and chats, rate limiting.
 - **Ingestion:** Docling parsing with OCR and table extraction, token-aware chunking, SHA-256 deduplication, SQS FIFO with dead-letter queue.
 - **Retrieval:** Titan Embed V2 (dense) and BM25 (sparse) fused with RRF, Amazon Rerank 1.0, neighbor-chunk expansion.
-- **Answering:** LangGraph workflow with query planning, multi-hop and aggregation paths, a deterministic clock-arithmetic tool, inline citations and SSE streaming.
+- **Answering:** LangGraph workflow with query planning, multi-hop and aggregation paths, inline citations and SSE streaming.
 - **Operations:** Terraform, GitHub Actions with OIDC, scale-to-zero Spot workers, AWS Budgets alerts.
 
 ## Architecture

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import itertools
 import logging
 import re
 import time
@@ -11,7 +9,6 @@ from typing import Any, Literal
 
 from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_stream_writer
 
@@ -19,11 +16,9 @@ from backend.config import Settings
 from rag.llm import (
     LLMUnavailableError,
     clone_llm_without_reasoning,
-    extract_usage_tokens,
     invoke_chat_model_with_retry,
 )
 from rag.prompts import (
-    CALCULATION_CHECK_PROMPT,
     EVIDENCE_CHECK_PROMPT,
     QA_PROMPT,
     QUERY_PLANNER_PROMPT,
@@ -31,8 +26,6 @@ from rag.prompts import (
     format_candidate_previews,
     format_citations,
     format_history_transcript,
-    format_offset_hints_section,
-    format_verified_calculations_section,
     parse_evidence_check,
     parse_query_plan,
     split_compound_questions,
@@ -40,12 +33,6 @@ from rag.prompts import (
 )
 from rag.reranker import RerankerUnavailableError
 from rag.retriever import HybridRerankRetriever, _document_dedup_key, interleave_document_lists
-from rag.time_tools import (
-    CLOCK_TOOLS,
-    CLOCK_TOOLS_BY_NAME,
-    ClockOffsetHint,
-    extract_clock_offset_hints,
-)
 from rag.workflows.state import RAGState
 
 logger = logging.getLogger(__name__)
@@ -56,51 +43,7 @@ _MULTI_HOP_INTENTS = frozenset({"multi_hop", "comparison"})
 # while out-of-domain negatives stay <= 0.00001. Cap threshold cleanly for these intents.
 _PARTIAL_EVIDENCE_RERANK_THRESHOLD_CAP = 0.002
 
-_CLOCK_TIME_RE = re.compile(r"\b\d{1,2}[:.]\d{2}\b")
 _WORD_TOKEN_RE = re.compile(r"[a-z]+")
-_TEMPORAL_QUERY_KEYWORDS = frozenset(
-    {
-        "time",
-        "when",
-        "before",
-        "after",
-        "wrong",
-        "log",
-        "logger",
-        "clock",
-        "entered",
-        "left",
-        "could",
-        "been",
-        "opened",
-        "taken",
-        "signed",
-        "at the",
-        "same time",
-    }
-)
-_MAX_CALCULATION_TOOL_ROUNDS = 4
-
-
-def _should_run_calculation_check(question: str, context: str) -> bool:
-    """Gate the clock-arithmetic pre-pass to temporal questions with clock times present."""
-    if not (_CLOCK_TIME_RE.search(question) or _CLOCK_TIME_RE.search(context)):
-        return False
-    tokens = _WORD_TOKEN_RE.findall(question.lower())
-    question_terms = set(tokens) | {f"{a} {b}" for a, b in itertools.pairwise(tokens)}
-    return bool(question_terms & _TEMPORAL_QUERY_KEYWORDS)
-
-
-def _format_tool_call_record(
-    name: str,
-    args: dict[str, Any],
-    result: str,
-    *,
-    enforced: bool = False,
-) -> str:
-    rendered_args = ", ".join(f"{k}={v!r}" for k, v in args.items())
-    suffix = " [direction enforced from source text]" if enforced else ""
-    return f"- {name}({rendered_args}) = {result}{suffix}"
 
 
 _GLOSS_STOPWORDS = frozenset(
@@ -200,75 +143,6 @@ def _rescue_uncovered_sub_query_top1(
     return rescued
 
 
-def _enforce_clock_tool_direction(
-    tool_name: str,
-    tool_args: dict[str, Any],
-    hints_by_mag: dict[int, list[ClockOffsetHint]],
-) -> tuple[dict[str, Any], bool]:
-    """Validate and enforce source-text offset sign on clock tool calls before execution."""
-    if not hints_by_mag:
-        return tool_args, False
-
-    if tool_name == "adjust_clock_reading":
-        raw_offset = tool_args.get("offset_minutes")
-        if raw_offset is None:
-            return tool_args, False
-        try:
-            mag = int(raw_offset)
-        except (TypeError, ValueError):
-            return tool_args, False
-        matching = hints_by_mag.get(mag)
-        if not matching:
-            return tool_args, False
-        directions = {h.reads for h in matching}
-        if len(directions) > 1:
-            logger.warning(
-                "Ambiguous clock offset hints for %d minutes (%s); skipping direction enforcement",
-                mag,
-                sorted(directions),
-            )
-            return tool_args, False
-        hint = matching[0]
-        behavior = str(tool_args.get("clock_behavior", ""))
-        is_ahead = behavior in {"fast", "ahead_of_local"}
-        is_behind = behavior in {"slow", "behind_local"}
-        if (hint.reads == "ahead" and is_ahead) or (hint.reads == "behind" and is_behind):
-            return tool_args, False
-        corrected = dict(tool_args)
-        corrected["clock_behavior"] = hint.preferred_behavior
-        return corrected, True
-
-    if tool_name == "shift_clock_time":
-        raw_minutes = tool_args.get("minutes")
-        if raw_minutes is None:
-            return tool_args, False
-        try:
-            mins = int(raw_minutes)
-        except (TypeError, ValueError):
-            return tool_args, False
-        mag = abs(mins)
-        matching = hints_by_mag.get(mag)
-        if mag == 0 or not matching:
-            return tool_args, False
-        directions = {h.reads for h in matching}
-        if len(directions) > 1:
-            logger.warning(
-                "Ambiguous clock offset hints for %d minutes (%s); skipping direction enforcement",
-                mag,
-                sorted(directions),
-            )
-            return tool_args, False
-        hint = matching[0]
-        expected_mins = -mag if hint.reads == "ahead" else mag
-        if mins == expected_mins:
-            return tool_args, False
-        corrected = dict(tool_args)
-        corrected["minutes"] = expected_mins
-        return corrected, True
-
-    return tool_args, False
-
-
 def _emit_custom(payload: dict[str, Any]) -> None:
     """Emit a custom LangGraph stream event when running inside an active stream context."""
     try:
@@ -358,10 +232,6 @@ class RAGWorkflowNodes:
             "rerank_query_count": 0,
             "effective_score_threshold": threshold,
             "effective_top_k": top_k,
-            "verified_calculations": "",
-            "calculation_check_ran": False,
-            "clock_hint_count": 0,
-            "clock_corrections": 0,
             "helper_prompt_tokens": 0,
             "helper_completion_tokens": 0,
             "retrieval_candidates": state.get(
@@ -780,133 +650,6 @@ class RAGWorkflowNodes:
             "node_timings": {"context_builder": round((time.perf_counter() - t0) * 1000, 2)},
         }
 
-    async def calculation_check(self, state: RAGState) -> dict[str, Any]:
-        """Run deterministic clock-arithmetic tools via helper LLM when temporal cues exist."""
-        question = state["question"]
-        context = state.get("context", "")
-        if not context or not _should_run_calculation_check(question, context):
-            return {
-                "verified_calculations": "",
-                "calculation_check_ran": False,
-                "clock_hint_count": 0,
-                "clock_corrections": 0,
-                "node_timings": {"calculation_check": 0.0},
-            }
-
-        t0 = time.perf_counter()
-        helper_in = state.get("helper_prompt_tokens", 0)
-        helper_out = state.get("helper_completion_tokens", 0)
-        hints = extract_clock_offset_hints(context)
-        hints_by_mag: dict[int, list[ClockOffsetHint]] = {}
-        for hint in hints:
-            hints_by_mag.setdefault(hint.offset_minutes, []).append(hint)
-        clock_corrections = 0
-
-        _emit_custom(
-            {
-                "type": "status",
-                "stage": "calculation_check",
-                "message": "Verifying clock arithmetic with deterministic tools...",
-            }
-        )
-        verified_lines: list[str] = []
-        try:
-            bound_llm = self._helper_llm.bind_tools(CLOCK_TOOLS)
-            prompt_value = await CALCULATION_CHECK_PROMPT.ainvoke(
-                {
-                    "context": context,
-                    "offset_hints_section": format_offset_hints_section(hints),
-                    "question": question,
-                }
-            )
-            messages: list[BaseMessage] = list(prompt_value.to_messages())
-            timeout_s = min(float(self._settings.llm_timeout_s), 20.0)
-
-            for _round in range(_MAX_CALCULATION_TOOL_ROUNDS):
-                # Deliberately do NOT pass LangGraph config callbacks so helper tool rounds
-                # never emit tokens into the SSE stream.
-                response = await asyncio.wait_for(bound_llm.ainvoke(messages), timeout=timeout_s)
-                p_tok, c_tok = extract_usage_tokens(response)
-                helper_in += p_tok or 0
-                helper_out += c_tok or 0
-
-                if not isinstance(response, AIMessage) or not response.tool_calls:
-                    break
-
-                messages.append(response)
-                for tc in response.tool_calls:
-                    tool_name = str(tc.get("name", ""))
-                    tool_args = dict(tc.get("args") or {})
-                    tool_call_id = str(tc.get("id") or f"call_{len(verified_lines)}")
-                    tool_obj = CLOCK_TOOLS_BY_NAME.get(tool_name)
-                    if tool_obj is None:
-                        messages.append(
-                            ToolMessage(
-                                content=f"ERROR: Unknown tool '{tool_name}'.",
-                                tool_call_id=tool_call_id,
-                            )
-                        )
-                        continue
-                    effective_args, enforced = _enforce_clock_tool_direction(
-                        tool_name, tool_args, hints_by_mag
-                    )
-                    if enforced:
-                        clock_corrections += 1
-                    try:
-                        output = str(tool_obj.invoke(effective_args))
-                        verified_lines.append(
-                            _format_tool_call_record(
-                                tool_name, effective_args, output, enforced=enforced
-                            )
-                        )
-                        tool_msg_content = (
-                            f"{output} [direction enforced from source text]"
-                            if enforced
-                            else output
-                        )
-                        messages.append(
-                            ToolMessage(content=tool_msg_content, tool_call_id=tool_call_id)
-                        )
-                    except Exception as tool_exc:
-                        messages.append(
-                            ToolMessage(
-                                content=f"ERROR: {tool_exc}",
-                                tool_call_id=tool_call_id,
-                            )
-                        )
-        except Exception as exc:
-            logger.warning("Calculation check skipped after helper error: %s", exc)
-            return {
-                "verified_calculations": "",
-                "calculation_check_ran": False,
-                "clock_hint_count": len(hints),
-                "clock_corrections": clock_corrections,
-                "helper_prompt_tokens": helper_in,
-                "helper_completion_tokens": helper_out,
-                "node_timings": {"calculation_check": round((time.perf_counter() - t0) * 1000, 2)},
-            }
-
-        logger.info(
-            "Calculation check completed (hints=%d, corrections=%d, records=%d)",
-            len(hints),
-            clock_corrections,
-            len(verified_lines),
-            extra={
-                "clock_hint_count": len(hints),
-                "clock_corrections": clock_corrections,
-                "verified_lines": verified_lines,
-            },
-        )
-        return {
-            "verified_calculations": "\n".join(verified_lines),
-            "calculation_check_ran": True,
-            "clock_hint_count": len(hints),
-            "clock_corrections": clock_corrections,
-            "helper_prompt_tokens": helper_in,
-            "helper_completion_tokens": helper_out,
-            "node_timings": {"calculation_check": round((time.perf_counter() - t0) * 1000, 2)},
-        }
-
     async def answer_generation(self, state: RAGState, config: RunnableConfig) -> dict[str, Any]:
         """Invoke Nova 2 Lite with QA_PROMPT; streams only final text tokens (no reasoning)."""
         t0 = time.perf_counter()
@@ -921,15 +664,11 @@ class RAGWorkflowNodes:
                 ),
             }
         )
-        verified_section = format_verified_calculations_section(
-            state.get("verified_calculations", "")
-        )
         prompt_value = await QA_PROMPT.ainvoke(
             {
                 "not_found_message": self._settings.not_found_message,
                 "history": state.get("trimmed_history") or [],
                 "context": state.get("context", ""),
-                "verified_calculations_section": verified_section,
                 "question": state["question"],
             },
             config=config,

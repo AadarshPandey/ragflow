@@ -52,10 +52,6 @@ class RAGState(TypedDict, total=False):
     candidates: list[Document]
     documents: list[Document]
     context: str
-    verified_calculations: str
-    calculation_check_ran: bool
-    clock_hint_count: int
-    clock_corrections: int
 
     # Final outputs & telemetry
     answer: str

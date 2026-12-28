@@ -794,3 +794,202 @@ async def test_worker_mid_job_cancellation_and_heartbeat_visibility_extender() -
             assert j_end is not None and j_end.status == JobStatus.CANCELED
     finally:
         await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqs_client_lifecycle_dlq_redrive_and_error_fallbacks() -> None:
+    """Cover real SQSClient receive/visibility/DLQ/redrive/readiness paths and fallbacks."""
+    from messaging.sqs_client import SQSClient
+
+    class _FakeSQSBoto:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+            self.deleted: list[dict[str, Any]] = []
+            self.visibility: list[dict[str, Any]] = []
+            self.fail_attrs = False
+            self.dlq_messages: list[dict[str, Any]] = [
+                {
+                    "MessageId": "dlq-1",
+                    "ReceiptHandle": "rh-dlq-1",
+                    "Body": '{"job_id":"j1"}',
+                    "Attributes": {"MessageGroupId": "doc-42"},
+                }
+            ]
+
+        def receive_message(self, **kwargs: Any) -> dict[str, Any]:
+            if "dlq" in kwargs["QueueUrl"]:
+                return {"Messages": list(self.dlq_messages)}
+            return {
+                "Messages": [
+                    {
+                        "MessageId": "m-1",
+                        "ReceiptHandle": "rh-1",
+                        "Body": '{"job_id":"j0"}',
+                        "Attributes": {"ApproximateReceiveCount": "2", "MessageGroupId": "doc-1"},
+                        "MessageAttributes": {
+                            "request_id": {"DataType": "String", "StringValue": "req-9"}
+                        },
+                    }
+                ]
+            }
+
+        def delete_message(self, **kwargs: Any) -> None:
+            self.deleted.append(kwargs)
+
+        def change_message_visibility(self, **kwargs: Any) -> None:
+            self.visibility.append(kwargs)
+
+        def send_message(self, **kwargs: Any) -> dict[str, str]:
+            self.sent.append(kwargs)
+            return {"MessageId": f"sent-{len(self.sent)}"}
+
+        def get_queue_attributes(self, **kwargs: Any) -> dict[str, Any]:
+            if self.fail_attrs:
+                raise RuntimeError("boom")
+            if "dlq" in kwargs["QueueUrl"]:
+                return {"Attributes": {"ApproximateNumberOfMessages": "3"}}
+            return {
+                "Attributes": {
+                    "ApproximateNumberOfMessages": "2",
+                    "ApproximateNumberOfMessagesNotVisible": "1",
+                    "ApproximateNumberOfMessagesDelayed": "4",
+                }
+            }
+
+    fake = _FakeSQSBoto()
+    settings = Settings(
+        _env_file=None,
+        env="test",
+        sqs_queue_url="https://sqs.us-west-2.amazonaws.com/123/main.fifo",
+        sqs_dlq_url="https://sqs.us-west-2.amazonaws.com/123/dlq.fifo",
+    )
+    sqs = SQSClient(settings, client=fake)
+
+    msgs = await sqs.receive_messages(max_messages=20)
+    assert len(msgs) == 1
+    assert msgs[0].receive_count == 2
+    assert msgs[0].request_id == "req-9"
+
+    # Clamps visibility timeout to AWS bounds [0, 43200]
+    await sqs.change_message_visibility("rh-1", -5)
+    await sqs.change_message_visibility("rh-1", 99999)
+    assert [v["VisibilityTimeout"] for v in fake.visibility] == [0, 43200]
+
+    await sqs.delete_message("rh-1")
+    assert fake.deleted[0]["ReceiptHandle"] == "rh-1"
+
+    # Truncates poison_reason attribute to 256 chars
+    dlq_id = await sqs.send_to_dlq("bad", "grp-1", "dedup-1", "x" * 400)
+    assert dlq_id == "sent-1"
+    assert len(fake.sent[0]["MessageAttributes"]["poison_reason"]["StringValue"]) == 256
+
+    assert await sqs.get_queue_depths() == {
+        "visible": 2,
+        "in_flight": 1,
+        "delayed": 4,
+        "dlq_visible": 3,
+    }
+    assert await sqs.check_ready() is True
+
+    fake.fail_attrs = True
+    assert await sqs.get_queue_depths() == {
+        "visible": 0,
+        "in_flight": 0,
+        "delayed": 0,
+        "dlq_visible": 0,
+    }
+    assert await sqs.check_ready() is False
+
+    peeked = await sqs.inspect_dlq(max_messages=5)
+    assert len(peeked) == 1 and peeked[0]["message_id"] == "dlq-1"
+
+    moved = await sqs.redrive_dlq(max_messages=5)
+    assert moved == 1
+    redriven = fake.sent[-1]
+    assert redriven["QueueUrl"] == settings.sqs_queue_url
+    assert redriven["MessageGroupId"] == "doc-42"
+    assert redriven["MessageDeduplicationId"] == "redrive-dlq-1"
+    assert fake.deleted[-1]["QueueUrl"] == settings.sqs_dlq_url
+    assert fake.deleted[-1]["ReceiptHandle"] == "rh-dlq-1"
+
+
+@pytest.mark.asyncio
+async def test_admin_service_guards_and_error_paths() -> None:
+    """Cover AdminService 400/404/409 guards and sqs=None fallbacks."""
+    from backend.errors import AppError
+    from backend.schemas.admin import AdminUserUpdateRequest
+    from backend.services.admin_service import AdminService
+    from storage.s3_client import S3StorageClient
+
+    settings = Settings(_env_file=None, env="test")
+    db = DatabaseManager(settings)
+    if not await db.check_connection():
+        await db.dispose()
+        pytest.skip("PostgreSQL not reachable on localhost:5432")
+    await truncate_all_tables(db)
+    try:
+        async with db.session_factory() as session:
+            admin = await UserRepository(session).create(
+                email="guard_admin@test.io",
+                password_hash="hash",
+                role=UserRole.ADMIN,
+            )
+            kb = await KnowledgeBaseRepository(session).create(
+                owner_id=admin.id,
+                name="Guard KB",
+                description=None,
+                embedding_model=settings.embedding_model,
+                chunk_method=ChunkMethod.GENERAL,
+                chunk_max_tokens=448,
+                retrieval_candidates=30,
+                retrieval_top_k=5,
+                score_threshold=0.05,
+            )
+            doc = await DocumentRepository(session).create(
+                doc_id=uuid.uuid4(),
+                knowledge_base_id=kb.id,
+                uploaded_by=admin.id,
+                filename="a.txt",
+                mime_type="text/plain",
+                size_bytes=5,
+                sha256="c" * 64,
+                s3_original_key="kb/doc/a.txt",
+            )
+            job = await IngestionJobRepository(session).create(
+                document_id=doc.id,
+                attempt=1,
+                trigger=JobTrigger.UPLOAD,
+            )
+            job.status = JobStatus.RUNNING
+            await session.commit()
+
+            svc = AdminService(
+                session=session,
+                settings=settings,
+                s3=S3StorageClient(settings, client=object()),
+                sqs=None,
+            )
+            assert await svc.inspect_dlq() == []
+            assert await svc.redrive_dlq() == 0
+
+            with pytest.raises(AppError) as missing_user:
+                await svc.update_user(admin, uuid.uuid4(), AdminUserUpdateRequest(is_active=False))
+            assert missing_user.value.status_code == 404
+            assert missing_user.value.code == "USER_NOT_FOUND"
+
+            with pytest.raises(AppError) as self_disable:
+                await svc.update_user(admin, admin.id, AdminUserUpdateRequest(is_active=False))
+            assert self_disable.value.status_code == 400
+            assert self_disable.value.code == "CANNOT_DEACTIVATE_SELF"
+
+            with pytest.raises(AppError) as missing_job:
+                await svc.retry_job(admin, uuid.uuid4())
+            assert missing_job.value.status_code == 404
+            assert missing_job.value.code == "JOB_NOT_FOUND"
+
+            with pytest.raises(AppError) as running_job:
+                await svc.retry_job(admin, job.id)
+            assert running_job.value.status_code == 409
+            assert running_job.value.code == "JOB_NOT_RETRYABLE"
+    finally:
+        await db.dispose()
