@@ -16,8 +16,6 @@ infrastructure/terraform
 .github
 scripts
 tests
-docs
-eval/runs
 *.svg
 *.html
 *.md

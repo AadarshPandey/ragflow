@@ -22,7 +22,7 @@ from database.connection import DatabaseManager
 from ingestion.reaper import IngestionReaper
 from messaging.sqs_client import SQSClient
 from rag.embeddings import build_embeddings
-from rag.llm import build_bedrock_llm
+from rag.llm import build_bedrock_helper_llm, build_bedrock_llm
 from rag.reranker import BedrockDocumentReranker
 from rag.retriever import HybridRerankRetriever
 from rag.vector_store import RAGVectorStore
@@ -79,6 +79,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.reranker = None
         app.state.retriever = None
         app.state.llm = None
+        app.state.helper_llm = None
         app.state.rag_workflow = None
         app.state.reaper = None
 
@@ -104,10 +105,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     score_threshold=app_settings.score_threshold,
                 )
                 app.state.llm = build_bedrock_llm(app_settings)
+                app.state.helper_llm = build_bedrock_helper_llm(app_settings)
                 app.state.rag_workflow = RAGWorkflow(
                     settings=app_settings,
                     retriever=app.state.retriever,
                     llm=app.state.llm,
+                    helper_llm=app.state.helper_llm,
                 )
 
             try:

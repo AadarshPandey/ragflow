@@ -228,17 +228,14 @@ class DocumentRepository:
         doc_id: uuid.UUID,
         owner_id: uuid.UUID,
         is_admin: bool = False,
-        include_deleting: bool = False,
     ) -> Document | None:
         stmt = (
             select(Document)
             .join(KnowledgeBase, Document.knowledge_base_id == KnowledgeBase.id)
-            .where(Document.id == doc_id)
+            .where(Document.id == doc_id, Document.status != DocumentStatus.DELETING)
         )
         if not is_admin:
             stmt = stmt.where(KnowledgeBase.owner_id == owner_id)
-        if not include_deleting:
-            stmt = stmt.where(Document.status != DocumentStatus.DELETING)
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def get_by_kb_and_sha256(

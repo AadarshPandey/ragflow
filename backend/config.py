@@ -83,35 +83,50 @@ class Settings(BaseSettings):
     # --- Qdrant ---
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: str | None = None
-    qdrant_collection: str = "chunks_bge_small_v15"
+    qdrant_collection: str = "chunks_titan_v2_512"
 
-    # --- Embeddings & Reranker ---
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
-    embedding_dim: int = 384
+    # --- Embeddings & Reranker (Serverless Amazon Bedrock in us-west-2 + local BM25) ---
+    embedding_model: str = "amazon.titan-embed-text-v2:0"
+    embedding_dim: int = 512
+    bedrock_embedding_region: str | None = None
+    embedding_timeout_s: int = Field(default=15, ge=3, le=120)
+    embedding_max_concurrency: int = Field(default=6, ge=1, le=32)
+    embedding_max_retries: int = Field(default=4, ge=0, le=10)
     sparse_model: str = "Qdrant/bm25"
     reranker_model: str = "amazon.rerank-v1:0"
     bedrock_rerank_region: str | None = None
     rerank_timeout_s: int = Field(default=15, ge=3, le=120)
     rerank_max_retries: int = Field(default=4, ge=0, le=10)
-    embedding_device: str = "cpu"
     embedding_batch_size: int = Field(default=32, ge=1, le=256)
 
-    # --- LLM (Amazon Bedrock Converse API — Amazon Nova Micro US inference profile) ---
-    bedrock_model_id: str = "us.amazon.nova-micro-v1:0"
+    # --- Two-Tier LLM (Amazon Bedrock Converse API in us-west-2) ---
+    # Answer tier: Amazon Nova 2 Lite (1M context, extended reasoning at 'low' effort)
+    # Helper tier: Amazon Nova Micro (fast deterministic Query Planner & Hop-2 Evidence Check)
+    bedrock_model_id: str = "global.amazon.nova-2-lite-v1:0"
+    bedrock_helper_model_id: str = "us.amazon.nova-micro-v1:0"
     bedrock_region: str | None = None
+    llm_reasoning_effort: Literal["off", "low", "medium", "high"] = "low"
     llm_temperature: float = Field(default=0.1, ge=0.0, le=2.0)
     llm_top_p: float = Field(default=0.9, ge=0.0, le=1.0)
-    llm_max_tokens: int = Field(default=768, ge=64, le=5000)
+    llm_max_tokens: int = Field(default=4096, ge=64, le=8192)
+    helper_llm_max_tokens: int = Field(default=512, ge=64, le=2048)
     llm_timeout_s: int = Field(default=60, ge=5, le=300)
     llm_max_retries: int = Field(default=2, ge=0, le=5)
 
     # --- RAG ---
     retrieval_candidates: int = Field(default=50, ge=5, le=100)
-    retrieval_top_k: int = Field(default=5, ge=1, le=30)
+    retrieval_top_k: int = Field(default=10, ge=1, le=30)
     score_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
     history_turns: int = Field(default=4, ge=0, le=20)
-    context_token_budget: int = Field(default=2700, ge=500, le=6500)
+    context_token_budget: int = Field(default=6000, ge=500, le=32000)
     history_token_budget: int = Field(default=1000, ge=200, le=3000)
+    max_retrieval_hops: int = Field(default=2, ge=1, le=3)
+    neighbor_window: int = Field(default=1, ge=0, le=3)
+    aggregation_top_k: int = Field(default=25, ge=5, le=50)
+    # Keep False on standard AWS Bedrock Rerank 1.0 quotas (~2-3 RPM) to guarantee 1 Rerank call
+    # per turn (using enriched multi-query rerank + Qdrant top-1 coverage rescue). Enable True
+    # only on accounts with elevated Bedrock Rerank TPS quotas.
+    rerank_per_sub_query: bool = False
     not_found_message: str = "I could not find the answer in the provided knowledge base documents."
 
     # --- Worker & Reliability ---
@@ -127,6 +142,7 @@ class Settings(BaseSettings):
         "s3_endpoint_url",
         "sqs_endpoint_url",
         "bedrock_region",
+        "bedrock_embedding_region",
         "bedrock_rerank_region",
         mode="before",
     )
@@ -155,6 +171,10 @@ class Settings(BaseSettings):
     @property
     def effective_bedrock_region(self) -> str:
         return self.bedrock_region or self.aws_region
+
+    @property
+    def effective_bedrock_embedding_region(self) -> str:
+        return self.bedrock_embedding_region or self.effective_bedrock_region
 
     @property
     def effective_bedrock_rerank_region(self) -> str:

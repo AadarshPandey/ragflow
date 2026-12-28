@@ -23,7 +23,7 @@ from rag.vector_store import RAGVectorStore
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_live_qdrant_and_postgres_hybrid_rerank_pipeline() -> None:
-    """Runs real Docling + LangChain BGE/BM25/Qdrant + BedrockRerank on live Qdrant & Postgres."""
+    """Runs real Docling + Titan Embed V2/BM25/Qdrant + BedrockRerank on live Qdrant & Postgres."""
     if not os.getenv("RUN_LIVE_INTEGRATION"):
         pytest.skip("Set RUN_LIVE_INTEGRATION=1 with live Qdrant/Postgres to run.")
 

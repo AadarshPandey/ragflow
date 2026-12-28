@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,7 +16,6 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_qdrant import SparseEmbeddings, SparseVector
 from qdrant_client import QdrantClient
-from sqlalchemy import text
 
 from backend.config import Settings
 from database.connection import DatabaseManager
@@ -31,7 +32,12 @@ from ingestion.indexer import DocumentIndexer
 from ingestion.worker import IngestionWorker
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import ReceivedSQSMessage
-from rag.embeddings import BGE_QUERY_INSTRUCTION, HybridEmbeddings, build_embeddings
+from rag.embeddings import (
+    BedrockTitanEmbeddings,
+    EmbeddingUnavailableError,
+    HybridEmbeddings,
+    build_embeddings,
+)
 from rag.reranker import (
     MAX_BEDROCK_RERANK_DOCS,
     BedrockDocumentReranker,
@@ -39,6 +45,7 @@ from rag.reranker import (
     build_bedrock_rerank_arn,
 )
 from rag.vector_store import RAGVectorStore, deterministic_point_id, document_to_retrieved_chunk
+from tests.unit.conftest import truncate_all_tables
 
 pytestmark = pytest.mark.filterwarnings(
     "error::langchain_core._api.deprecation.LangChainDeprecationWarning"
@@ -168,6 +175,17 @@ async def test_qdrant_named_vectors_hybrid_rrf_scroll_and_enable_disable() -> No
     assert [c["chunk_index"] for c in preview] == [0, 1]
     assert preview[0]["is_enabled"] is True
 
+    # Neighbor expansion fetches chunk_index +/- 1 in same KB/document while respecting boundaries
+    neighbors = await store.fetch_neighbor_chunks(
+        kb_ids=[kb_id],
+        doc_chunk_pairs=[(str(doc_a), 0)],
+        window=1,
+    )
+    assert len(neighbors) == 1
+    assert neighbors[0].metadata["chunk_index"] == 1
+    assert neighbors[0].metadata["is_neighbor"] is True
+    assert "Annual paid leave" in neighbors[0].page_content
+
     # Hybrid RRF query ranks exact error code chunk #1 and populates Document metadata
     hits = await store.hybrid_search(
         query="ERR-9042 SQS visibility timeout",
@@ -245,13 +263,7 @@ async def test_worker_full_parse_chunk_embed_and_index_reaches_indexed() -> None
     await store.ensure_collection()
 
     try:
-        async with db.engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE chat_messages, chat_sessions, ingestion_job_events, "
-                    "ingestion_jobs, documents, knowledge_bases, users CASCADE"
-                )
-            )
+        await truncate_all_tables(db)
 
         md_bytes = (
             b"# AWS Architecture\n\nAmazon SQS FIFO guarantees single-worker processing "
@@ -448,6 +460,34 @@ async def test_reranker_compressor_and_embeddings_factory_units() -> None:
     assert strict.reranker is reranker.reranker
     assert list(await strict.acompress_documents([d1, d2], "target")) == []
 
+    # Dominant-signal floor rescues clear sub-threshold top-1 hit (>=0.0004 and >=5x top-2)
+    # while flat out-of-domain noise (<=0.00002) still returns empty for no_context.
+    class _SignalFloorClient:
+        def __init__(self, results: list[dict[str, Any]]) -> None:
+            self._results = results
+
+        def rerank(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            return {"results": self._results}
+
+    signal_reranker = BedrockDocumentReranker.from_settings(
+        settings,
+        client=_SignalFloorClient(
+            [{"index": 0, "relevanceScore": 0.0018}, {"index": 1, "relevanceScore": 0.00003}]
+        ),
+    ).with_overrides(top_n=5, score_threshold=0.002)
+    rescued = list(await signal_reranker.acompress_documents([d1, d2], "paraphrase"))
+    assert len(rescued) == 1
+    assert rescued[0].metadata["rerank_score"] == 0.0018
+
+    ood_reranker = BedrockDocumentReranker.from_settings(
+        settings,
+        client=_SignalFloorClient(
+            [{"index": 0, "relevanceScore": 0.000013}, {"index": 1, "relevanceScore": 0.000011}]
+        ),
+    ).with_overrides(top_n=5, score_threshold=0.002)
+    assert list(await ood_reranker.acompress_documents([d1, d2], "chocolate cake")) == []
+
     # Enforces single-query 100-doc cap for Amazon Bedrock Rerank pricing guard
     many_docs = [
         Document(page_content=f"chunk {i}", metadata={"chunk_id": str(i)})
@@ -467,30 +507,76 @@ async def test_reranker_compressor_and_embeddings_factory_units() -> None:
     assert "bedrock:Rerank" in str(denied_exc.value)
     assert "bedrock:InvokeModel" in str(denied_exc.value)
 
-    # Verify build_embeddings configures HuggingFaceEmbeddings (BGE query prompt) + FastEmbedSparse
-    captured: dict[str, Any] = {}
+    # Verify BedrockTitanEmbeddings payload, bounded concurrency, and IAM error mapping
+    class _FakeTitanRuntime:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.error: Exception | None = None
+            self.bad_dim: bool = False
 
-    def _fake_hf(**kwargs: Any) -> Embeddings:
-        captured["hf"] = kwargs
-        return DeterministicDenseEmbeddings(dim=4)
+        def invoke_model(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(kwargs)
+            if self.error is not None:
+                raise self.error
+            req_body = json.loads(kwargs["body"])
+            dim = 4 if self.bad_dim else int(req_body["dimensions"])
+            seed = sum(ord(ch) for ch in req_body["inputText"]) % 10
+            vec = [0.0] * dim
+            vec[seed % dim] = 1.0
+            return {"body": io.BytesIO(json.dumps({"embedding": vec}).encode("utf-8"))}
+
+    fake_titan = _FakeTitanRuntime()
+    titan_settings = Settings(
+        _env_file=None,
+        env="test",
+        aws_region="us-west-2",
+        embedding_model="amazon.titan-embed-text-v2:0",
+        embedding_dim=512,
+        embedding_max_concurrency=2,
+    )
+    titan = BedrockTitanEmbeddings.from_settings(titan_settings, client=fake_titan)
+    q_vec = titan.embed_query("hello titan")
+    assert len(q_vec) == 512
+    sent_payload = json.loads(fake_titan.calls[0]["body"])
+    assert fake_titan.calls[0]["modelId"] == "amazon.titan-embed-text-v2:0"
+    assert sent_payload == {"inputText": "hello titan", "dimensions": 512, "normalize": True}
+
+    # Sync + async multi-document embedding preserve exact order under bounded concurrency
+    sync_vecs = titan.embed_documents(["alpha", "beta", "gamma"])
+    async_vecs = await titan.aembed_documents(["alpha", "beta", "gamma"])
+    assert len(sync_vecs) == 3 and len(async_vecs) == 3
+    assert sync_vecs == async_vecs
+
+    # Dimension mismatch raises non-retryable EmbeddingUnavailableError
+    fake_titan.bad_dim = True
+    with pytest.raises(EmbeddingUnavailableError) as dim_exc:
+        titan.embed_query("mismatch")
+    assert dim_exc.value.retryable is False
+    fake_titan.bad_dim = False
+
+    # AccessDeniedException translates to non-retryable EmbeddingUnavailableError with IAM hint
+    fake_titan.error = ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "Not authorized"}},
+        "InvokeModel",
+    )
+    with pytest.raises(EmbeddingUnavailableError) as embed_denied:
+        titan.embed_query("blocked")
+    assert embed_denied.value.retryable is False
+    assert "bedrock:InvokeModel" in str(embed_denied.value)
+    assert "amazon.titan-embed-text-v2:0" in str(embed_denied.value)
+
+    # Verify build_embeddings configures BedrockTitanEmbeddings + FastEmbedSparse
+    captured: dict[str, Any] = {}
 
     def _fake_sparse(**kwargs: Any) -> SparseEmbeddings:
         captured["sparse"] = kwargs
         return DeterministicSparseEmbeddings()
 
-    settings = Settings(env="test", embedding_batch_size=16)
-    with (
-        patch("rag.embeddings.HuggingFaceEmbeddings", side_effect=_fake_hf),
-        patch("rag.embeddings.FastEmbedSparse", side_effect=_fake_sparse),
-    ):
-        bundle = build_embeddings(settings)
+    with patch("rag.embeddings.FastEmbedSparse", side_effect=_fake_sparse):
+        bundle = build_embeddings(titan_settings, bedrock_client=fake_titan)
 
-    assert isinstance(bundle.dense, Embeddings)
+    assert isinstance(bundle.dense, BedrockTitanEmbeddings)
+    assert bundle.dense.model_id == "amazon.titan-embed-text-v2:0"
+    assert bundle.dense.dimensions == 512
     assert isinstance(bundle.sparse, SparseEmbeddings)
-    assert captured["hf"]["model_name"] == settings.embedding_model
-    assert captured["hf"]["encode_kwargs"]["normalize_embeddings"] is True
-    assert captured["hf"]["encode_kwargs"]["batch_size"] == 16
-    assert "prompt" not in captured["hf"]["encode_kwargs"]
-    assert captured["hf"]["query_encode_kwargs"]["prompt"] == BGE_QUERY_INSTRUCTION
-    assert captured["hf"]["query_encode_kwargs"]["normalize_embeddings"] is True
-    assert captured["sparse"]["model_name"] == settings.sparse_model
+    assert captured["sparse"]["model_name"] == titan_settings.sparse_model

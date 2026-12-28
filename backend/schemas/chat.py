@@ -37,6 +37,7 @@ class CitationItem(BaseModel):
     score: float
     snippet: str
     cited: bool = True
+    is_neighbor: bool = False
 
 
 class ChatMessageRequest(BaseModel):

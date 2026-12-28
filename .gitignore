@@ -61,7 +61,6 @@ override.tf.json
 models/
 tmp/
 *.log
-eval/runs/
 get-docker.sh
 
 # IDE & OS

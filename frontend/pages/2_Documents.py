@@ -406,9 +406,15 @@ def render_document_table() -> None:
                     st.rerun()
                 except APIError as exc:
                     st.error(exc.message)
-            if b2.button("Logs/Chunks", key=f"inspect_{doc['id']}"):
+            is_inspected = st.session_state.get("inspect_doc_id") == doc["id"]
+            if b2.button(
+                "Logs/Chunks",
+                key=f"inspect_{doc['id']}",
+                type="primary" if is_inspected else "secondary",
+            ):
                 st.session_state["inspect_doc_id"] = doc["id"]
                 st.session_state["inspect_doc_name"] = doc["filename"]
+                st.rerun(scope="app")
             if b3.button("Delete", key=f"del_{doc['id']}"):
                 try:
                     with st.spinner(f"Deleting {doc['filename']}..."):
@@ -427,11 +433,17 @@ render_document_table()
 inspect_id = st.session_state.get("inspect_doc_id")
 if inspect_id:
     st.divider()
-    st.subheader(f"Inspector: {st.session_state.get('inspect_doc_name', inspect_id)}")
+    hdr_col, close_col = st.columns([6, 1])
+    hdr_col.subheader(f"Inspector: {st.session_state.get('inspect_doc_name', inspect_id)}")
+    if close_col.button("Close", key="close_inspector", use_container_width=True):
+        st.session_state.pop("inspect_doc_id", None)
+        st.session_state.pop("inspect_doc_name", None)
+        st.rerun()
     tab_chunks, tab_jobs = st.tabs(["Chunk Preview", "Ingestion Job Logs"])
     with tab_chunks:
         try:
-            chunk_data = client.list_document_chunks(inspect_id, page=1, page_size=25)
+            with st.spinner("Loading chunks..."):
+                chunk_data = client.list_document_chunks(inspect_id, page=1, page_size=25)
             chunks = chunk_data.get("items", [])
             if not chunks:
                 st.info("No indexed chunks available yet.")
@@ -445,7 +457,8 @@ if inspect_id:
             st.error(exc.message)
     with tab_jobs:
         try:
-            jobs = client.list_document_jobs(inspect_id)
+            with st.spinner("Loading ingestion job logs..."):
+                jobs = client.list_document_jobs(inspect_id)
             for job in jobs:
                 with st.expander(
                     f"Attempt #{job['attempt']} | Status: `{job['status']}` | "

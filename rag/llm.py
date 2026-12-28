@@ -1,4 +1,4 @@
-"""LangChain AWS ChatBedrockConverse factory, usage extraction, and retry/error helpers."""
+"""LangChain AWS ChatBedrockConverse factory (Nova 2 Lite + Nova Micro) and streaming helpers."""
 
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ _NON_RETRYABLE_BEDROCK_CODES = frozenset(
     }
 )
 
+_REASONING_BLOCK_TYPES = frozenset({"reasoning_content", "reasoningContent", "thinking"})
+
 
 class LLMUnavailableError(RuntimeError):
     """Raised when Amazon Bedrock is throttled, unreachable, misconfigured, or timing out."""
@@ -38,8 +40,36 @@ class LLMUnavailableError(RuntimeError):
         self.retryable = retryable
 
 
+def _extract_visible_text_from_blocks(blocks: list[Any]) -> str:
+    """Extract only visible text blocks, strictly filtering out reasoning/thinking blocks."""
+    parts: list[str] = []
+    for block in blocks:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict):
+            block_type = block.get("type")
+            if (
+                block_type in _REASONING_BLOCK_TYPES
+                or "reasoning_content" in block
+                or "reasoningContent" in block
+                or "thinking" in block
+            ):
+                continue
+            if (block_type is None or block_type == "text") and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+    return "".join(parts)
+
+
+def _has_visible_text_token(token: str | list[str | dict[str, Any]]) -> bool:
+    if isinstance(token, str):
+        return bool(token)
+    if isinstance(token, list):
+        return bool(_extract_visible_text_from_blocks(token))
+    return False
+
+
 class _TokenEmissionTracker(AsyncCallbackHandler):
-    """Tracks whether any non-empty token was emitted so retries never duplicate streamed output."""
+    """Tracks whether any visible text token was emitted so retries never duplicate output."""
 
     def __init__(self) -> None:
         self.emitted_tokens = False
@@ -55,26 +85,20 @@ class _TokenEmissionTracker(AsyncCallbackHandler):
         **kwargs: Any,
     ) -> None:
         del chunk, run_id, parent_run_id, tags, kwargs
-        if token:
+        if _has_visible_text_token(token):
             self.emitted_tokens = True
 
 
 def extract_message_text(message: BaseMessage | AIMessageChunk) -> str:
-    """Safely extract plain text from a LangChain BaseMessage or AIMessageChunk."""
-    text = getattr(message, "text", None)
-    if isinstance(text, str):
-        return text
+    """Extract visible plain text from a LangChain message/chunk, excluding reasoningContent."""
     content = message.content
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and isinstance(block.get("text"), str):
-                parts.append(block["text"])
-        return "".join(parts)
+        return _extract_visible_text_from_blocks(content)
+    text = getattr(message, "text", None)
+    if isinstance(text, str):
+        return text
     return str(content)
 
 
@@ -144,7 +168,7 @@ def build_bedrock_llm(
     *,
     client: Any | None = None,
 ) -> ChatBedrockConverse:
-    """Build a LangChain ChatBedrockConverse instance configured from Settings."""
+    """Build primary Answer ChatBedrockConverse (Nova 2 Lite with optional extended reasoning)."""
     timeout_s = float(settings.llm_timeout_s)
     kwargs: dict[str, Any] = {
         "model_id": settings.bedrock_model_id,
@@ -152,7 +176,6 @@ def build_bedrock_llm(
         "temperature": settings.llm_temperature,
         "top_p": settings.llm_top_p,
         "max_tokens": settings.llm_max_tokens,
-        # us.amazon.nova-micro-v1:0 supports ConverseStream natively; keep False for overrides.
         "disable_streaming": False,
         "config": BotoConfig(
             connect_timeout=min(timeout_s, 15.0),
@@ -160,9 +183,56 @@ def build_bedrock_llm(
             retries={"max_attempts": 1, "mode": "standard"},
         ),
     }
+    if settings.llm_reasoning_effort != "off" and "nova-2" in settings.bedrock_model_id.lower():
+        kwargs["additional_model_request_fields"] = {
+            "reasoningConfig": {
+                "type": "enabled",
+                "maxReasoningEffort": settings.llm_reasoning_effort,
+            }
+        }
     if client is not None:
         kwargs["client"] = client
     return ChatBedrockConverse(**kwargs)
+
+
+def build_bedrock_helper_llm(
+    settings: Settings,
+    *,
+    client: Any | None = None,
+) -> ChatBedrockConverse:
+    """Build fast deterministic Helper ChatBedrockConverse (Nova Micro) for planning & hop-check."""
+    timeout_s = min(float(settings.llm_timeout_s), 25.0)
+    kwargs: dict[str, Any] = {
+        "model_id": settings.bedrock_helper_model_id,
+        "region_name": settings.effective_bedrock_region,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "max_tokens": settings.helper_llm_max_tokens,
+        "disable_streaming": False,
+        "config": BotoConfig(
+            connect_timeout=min(timeout_s, 10.0),
+            read_timeout=timeout_s,
+            retries={"max_attempts": 1, "mode": "standard"},
+        ),
+    }
+    if client is not None:
+        kwargs["client"] = client
+    return ChatBedrockConverse(**kwargs)
+
+
+def clone_llm_without_reasoning(llm: BaseChatModel) -> BaseChatModel | None:
+    """Return a non-mutating copy of ChatBedrockConverse with reasoningConfig disabled.
+
+    Used as a one-shot recovery path if extended reasoning consumes 100% of ``max_tokens``
+    and leaves zero visible answer text after filtering ``reasoning_content`` blocks.
+    """
+    if not isinstance(llm, ChatBedrockConverse):
+        return None
+    extra = llm.additional_model_request_fields
+    if not isinstance(extra, dict) or "reasoningConfig" not in extra:
+        return None
+    remaining = {k: v for k, v in extra.items() if k != "reasoningConfig"}
+    return llm.model_copy(update={"additional_model_request_fields": remaining or None})
 
 
 def _merge_tracker_config(
@@ -183,7 +253,7 @@ async def invoke_chat_model_with_retry(
     """Invoke a LangChain BaseChatModel with bounded exponential backoff on transient failures.
 
     Forwarding ``config`` lets LangGraph's ``stream_mode="messages"`` intercept streaming tokens
-    natively. Retries stop immediately if any token has already been emitted to the stream.
+    natively. Retries stop immediately if any visible text token was already emitted.
     """
     model_id = str(getattr(llm, "model_id", None) or getattr(llm, "model", None) or "bedrock")
     last_err: LLMUnavailableError | None = None

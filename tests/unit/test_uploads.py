@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from qdrant_client import QdrantClient
 
 from backend.config import Settings
 from backend.errors import AppError
@@ -16,6 +16,8 @@ from backend.main import create_app
 from backend.schemas.documents import DocumentUpdateRequest
 from backend.schemas.kb import KnowledgeBaseCreate, KnowledgeBaseUpdate
 from backend.services.auth_service import (
+    AuthService,
+    bootstrap_admin_user,
     create_access_token,
     decode_access_token,
     hash_password,
@@ -28,11 +30,16 @@ from backend.services.document_service import (
 )
 from backend.services.kb_service import KnowledgeBaseService
 from database.connection import DatabaseManager
-from database.models import DocumentStatus, JobTrigger, User, UserRole
+from database.models import DocumentStatus, JobStatus, JobTrigger, User, UserRole
 from database.repositories import DocumentRepository, IngestionJobRepository, UserRepository
+from ingestion.chunker import DocumentChunk
+from ingestion.indexer import DocumentIndexer
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import SQSClient
+from rag.vector_store import RAGVectorStore
 from storage.s3_client import S3BucketNotFoundError, S3StorageClient, sanitize_filename
+from tests.unit.conftest import MissingBucketS3Boto, truncate_all_tables
+from tests.unit.test_vector_store import build_deterministic_fake_embeddings
 
 
 class _FakeS3Boto:
@@ -186,7 +193,7 @@ def test_ingestion_requested_from_models_maps_fields() -> None:
         id=uuid.uuid4(),
         owner_id=uuid.uuid4(),
         name="Spec KB",
-        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_model="amazon.titan-embed-text-v2:0",
         chunk_method=ChunkMethod.TABLE,
         chunk_max_tokens=384,
     )
@@ -237,13 +244,7 @@ async def test_auth_kb_and_document_upload_api_flow() -> None:
             pytest.skip("PostgreSQL container not running")
 
         # Clean tables for deterministic test run
-        async with app.state.db.engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE chat_messages, chat_sessions, ingestion_job_events, "
-                    "ingestion_jobs, documents, knowledge_bases, users CASCADE"
-                )
-            )
+        await truncate_all_tables(app.state.db)
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             # 1. Register & login user A
@@ -433,24 +434,8 @@ async def test_auth_kb_and_document_upload_api_flow() -> None:
 
 @pytest.mark.asyncio
 async def test_s3_delete_prefix_treats_missing_bucket_as_empty() -> None:
-    class _NoSuchBucketError(Exception):
-        pass
-
-    class _Exceptions:
-        NoSuchBucket = _NoSuchBucketError
-
-    class _MissingBucketS3Boto:
-        exceptions = _Exceptions()
-
-        def get_paginator(self, _name: str) -> Any:
-            class _Paginator:
-                def paginate(self, **_kwargs: Any) -> list[dict[str, Any]]:
-                    raise _NoSuchBucketError("The specified bucket does not exist")
-
-            return _Paginator()
-
     s3 = S3StorageClient(
-        Settings(env="test", s3_bucket="missing-bucket"), client=_MissingBucketS3Boto()
+        Settings(env="test", s3_bucket="missing-bucket"), client=MissingBucketS3Boto()
     )
     deleted = await s3.delete_prefix("kb/1/doc/2/")
     assert deleted == 0
@@ -458,20 +443,8 @@ async def test_s3_delete_prefix_treats_missing_bucket_as_empty() -> None:
 
 @pytest.mark.asyncio
 async def test_s3_upload_fileobj_raises_bucket_not_found_error() -> None:
-    class _NoSuchBucketError(Exception):
-        pass
-
-    class _Exceptions:
-        NoSuchBucket = _NoSuchBucketError
-
-    class _MissingBucketUploadS3Boto:
-        exceptions = _Exceptions()
-
-        def upload_fileobj(self, *_args: Any, **_kwargs: Any) -> None:
-            raise _NoSuchBucketError("The specified bucket does not exist")
-
     s3 = S3StorageClient(
-        Settings(env="test", s3_bucket="missing-bucket"), client=_MissingBucketUploadS3Boto()
+        Settings(env="test", s3_bucket="missing-bucket"), client=MissingBucketS3Boto()
     )
     with pytest.raises(S3BucketNotFoundError) as exc_info:
         await s3.upload_fileobj(io.BytesIO(b"hello"), "kb/1/doc/2/original/a.txt")
@@ -497,13 +470,7 @@ async def test_reupload_same_file_allowed_while_previous_delete_is_deferred() ->
         if not await app.state.db.check_connection():
             pytest.skip("PostgreSQL container not running")
 
-        async with app.state.db.engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE chat_messages, chat_sessions, ingestion_job_events, "
-                    "ingestion_jobs, documents, knowledge_bases, users CASCADE"
-                )
-            )
+        await truncate_all_tables(app.state.db)
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             await client.post(
@@ -576,21 +543,23 @@ async def test_reupload_same_file_allowed_while_previous_delete_is_deferred() ->
 
 
 @pytest.mark.asyncio
-async def test_kb_and_document_service_update_cancel_reparse_delete() -> None:
-    settings = Settings(env="test", load_models_on_startup=False)
+async def test_kb_and_document_service_update_cancel_reparse_and_fail_closed_delete() -> None:
+    settings = Settings(
+        env="test",
+        load_models_on_startup=False,
+        sqs_queue_url="https://sqs.us-west-2.amazonaws.com/000/rag-ingestion.fifo",
+    )
     db = DatabaseManager(settings)
     if not await db.check_connection():
         await db.dispose()
         pytest.skip("PostgreSQL container not running")
 
     try:
-        async with db.engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE chat_messages, chat_sessions, ingestion_job_events, "
-                    "ingestion_jobs, documents, knowledge_bases, users CASCADE"
-                )
-            )
+        await truncate_all_tables(db)
+        fake_s3 = _FakeS3Boto()
+        fake_sqs = _FakeSQSBoto()
+        s3 = S3StorageClient(settings, client=fake_s3)
+        sqs = SQSClient(settings, client=fake_sqs)
 
         async with db.session_factory() as session:
             user = await UserRepository(session).create(
@@ -598,13 +567,13 @@ async def test_kb_and_document_service_update_cancel_reparse_delete() -> None:
             )
             await session.commit()
 
-            kb_svc = KnowledgeBaseService(session, settings)
+            kb_svc = KnowledgeBaseService(session, settings, s3=s3)
             kb = await kb_svc.create(user, KnowledgeBaseCreate(name="Service KB"))
             updated_kb = await kb_svc.update(
                 user,
                 kb.id,
                 KnowledgeBaseUpdate(
-                    description="Updated desc", retrieval_top_k=8, score_threshold=0.4
+                    description="Updated desc", retrieval_top_k=8, score_threshold=0.05
                 ),
             )
             assert updated_kb.description == "Updated desc"
@@ -621,12 +590,13 @@ async def test_kb_and_document_service_update_cancel_reparse_delete() -> None:
                 s3_original_key="kb/1/doc/1/original/spec.pdf",
                 status=DocumentStatus.INDEXED,
             )
-            await IngestionJobRepository(session).create(
+            job1 = await IngestionJobRepository(session).create(
                 document_id=doc.id, attempt=1, trigger=JobTrigger.UPLOAD
             )
+            job1.status = JobStatus.SUCCEEDED
             await session.commit()
 
-            doc_svc = DocumentService(session, settings, s3=object())  # type: ignore[arg-type]
+            doc_svc = DocumentService(session, settings, s3=s3, sqs=sqs)
             patched = await doc_svc.update(
                 user,
                 doc.id,
@@ -635,14 +605,240 @@ async def test_kb_and_document_service_update_cancel_reparse_delete() -> None:
             assert patched.is_enabled is False
             assert patched.doc_metadata == {"team": "rag"}
 
+            # Reparse creates attempt 2 and enqueues to SQS; second reparse while active -> 409
+            job2 = await doc_svc.reparse(user, doc.id)
+            assert job2.attempt == 2
+            assert job2.sqs_message_id == "msg-1"
+            with pytest.raises(AppError) as active_exc:
+                await doc_svc.reparse(user, doc.id)
+            assert active_exc.value.status_code == 409
+            assert active_exc.value.code == "JOB_IN_PROGRESS"
+
             # Cancel while queued
-            doc.status = DocumentStatus.QUEUED
-            await session.commit()
             canceled = await doc_svc.cancel(user, doc.id)
             assert canceled.cancel_requested is True
 
+            # Fail-closed KB delete: Qdrant failure returns 503 and preserves KB in DB
+            class _FailingVectorStore:
+                async def delete_by_kb(self, _kb_id: uuid.UUID) -> None:
+                    raise RuntimeError("Qdrant unavailable")
+
+            kb_svc_fail = KnowledgeBaseService(
+                session, settings, s3=s3, vector_store=_FailingVectorStore()
+            )
+            with pytest.raises(AppError) as del_exc:
+                await kb_svc_fail.delete(user, kb.id)
+            assert del_exc.value.status_code == 503
+            assert del_exc.value.code == "VECTOR_STORE_DELETE_FAILED"
+            assert await kb_svc.get_for_user(user, kb.id) is not None
+
+            # Delete succeeds once external cleanup succeeds
             await kb_svc.delete(user, kb.id)
             items, total = await kb_svc.list_for_user(user)
             assert total == 0 and items == []
     finally:
         await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_auth_service_error_paths_and_admin_bootstrap() -> None:
+    """Cover bootstrap_admin_user, registration gates, inactive accounts, and JWT error paths."""
+    import jwt as pyjwt
+
+    settings = Settings(
+        env="test",
+        jwt_secret="auth-error-path-secret-key-32bytes!!",
+        admin_email="root@test.io",
+        admin_password="BootstrapPassword123!",
+        allow_registration=True,
+    )
+    db = DatabaseManager(settings)
+    if not await db.check_connection():
+        await db.dispose()
+        pytest.skip("PostgreSQL container not running")
+
+    try:
+        await truncate_all_tables(db)
+        async with db.session_factory() as session:
+            # 1. Fresh DB bootstraps admin; re-run is idempotent
+            admin = await bootstrap_admin_user(session, settings)
+            assert admin is not None
+            assert admin.role == UserRole.ADMIN
+            same_admin = await bootstrap_admin_user(session, settings)
+            assert same_admin is not None and same_admin.id == admin.id
+
+            # Different admin_email skipped when DB already has users
+            other_admin = await bootstrap_admin_user(
+                session, settings.model_copy(update={"admin_email": "second@test.io"})
+            )
+            assert other_admin is None
+
+            # 2. Registration disabled -> 403
+            closed_auth = AuthService(
+                session, settings.model_copy(update={"allow_registration": False})
+            )
+            with pytest.raises(AppError) as reg_closed:
+                await closed_auth.register("new@test.io", "Password123!")
+            assert reg_closed.value.status_code == 403
+            assert reg_closed.value.code == "REGISTRATION_DISABLED"
+
+            # 3. Duplicate email -> 409
+            auth = AuthService(session, settings)
+            user = await auth.register("dup@test.io", "Password123!")
+            with pytest.raises(AppError) as dup_exc:
+                await auth.register("dup@test.io", "Password123!")
+            assert dup_exc.value.status_code == 409
+            assert dup_exc.value.code == "EMAIL_ALREADY_EXISTS"
+
+            # 4. Deactivated user blocked on both login and token lookup
+            token, _, _ = await auth.login("dup@test.io", "Password123!")
+            user.is_active = False
+            await session.commit()
+            with pytest.raises(AppError) as inactive_login:
+                await auth.login("dup@test.io", "Password123!")
+            assert inactive_login.value.status_code == 403
+            assert inactive_login.value.code == "USER_INACTIVE"
+            with pytest.raises(AppError) as inactive_tok:
+                await auth.get_user_from_token(token)
+            assert inactive_tok.value.status_code == 403
+
+            # 5. Expired & invalid JWT errors
+            expired_tok = pyjwt.encode(
+                {"sub": str(admin.id), "exp": 1},
+                settings.jwt_secret,
+                algorithm=settings.jwt_algorithm,
+            )
+            with pytest.raises(AppError) as exp_exc:
+                decode_access_token(expired_tok, settings)
+            assert exp_exc.value.code == "TOKEN_EXPIRED"
+
+            with pytest.raises(AppError) as inv_exc:
+                decode_access_token("not-a-valid-jwt", settings)
+            assert inv_exc.value.code == "INVALID_TOKEN"
+    finally:
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_upload_guardrails_chunks_endpoint_and_integrity_error_cleanup() -> None:
+    """Cover 413 oversized, 400 empty, GET /chunks, and IntegrityError -> 409 + S3 cleanup."""
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import IntegrityError
+
+    settings = Settings(
+        env="test",
+        embedding_dim=8,
+        qdrant_collection="test_chunks_api",
+        max_upload_mb=1,
+        load_models_on_startup=False,
+        sqs_queue_url="https://sqs.us-west-2.amazonaws.com/000/rag-ingestion.fifo",
+    )
+    app = create_app(settings)
+    fake_s3 = _FakeS3Boto()
+    fake_sqs = _FakeSQSBoto()
+
+    async with app.router.lifespan_context(app):
+        if not await app.state.db.check_connection():
+            pytest.skip("PostgreSQL container not running")
+
+        await truncate_all_tables(app.state.db)
+        app.state.s3 = S3StorageClient(settings, client=fake_s3)
+        app.state.sqs = SQSClient(settings, client=fake_sqs)
+        emb = build_deterministic_fake_embeddings(dim=8)
+        store = RAGVectorStore(settings, embeddings=emb, client=QdrantClient(":memory:"))
+        await store.ensure_collection()
+        app.state.vector_store = store
+
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": "guard@test.io", "password": "Password123!"},
+                )
+                tok = (
+                    await client.post(
+                        "/api/v1/auth/login",
+                        json={"email": "guard@test.io", "password": "Password123!"},
+                    )
+                ).json()["access_token"]
+                headers = {"Authorization": f"Bearer {tok}"}
+
+                kb_id = (
+                    await client.post(
+                        "/api/v1/knowledge-bases",
+                        headers=headers,
+                        json={"name": "Guardrails KB"},
+                    )
+                ).json()["id"]
+
+                # 1. Empty upload -> 400 EMPTY_FILE
+                empty_resp = await client.post(
+                    f"/api/v1/knowledge-bases/{kb_id}/documents",
+                    headers=headers,
+                    files=[("files", ("empty.md", b"", "text/markdown"))],
+                )
+                assert empty_resp.status_code == 400
+                assert empty_resp.json()["error"]["code"] == "EMPTY_FILE"
+
+                # 2. Oversized upload (> 1 MB) -> 413 PAYLOAD_TOO_LARGE
+                big_resp = await client.post(
+                    f"/api/v1/knowledge-bases/{kb_id}/documents",
+                    headers=headers,
+                    files=[("files", ("huge.md", b"a" * (1024 * 1024 + 10), "text/markdown"))],
+                )
+                assert big_resp.status_code == 413
+                assert big_resp.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+                # 3. Simulated concurrent IntegrityError on DB insert -> 409 + S3 object cleaned up
+                assert len(fake_s3.objects) == 0
+                with patch.object(
+                    DocumentRepository,
+                    "create",
+                    side_effect=IntegrityError("INSERT", {}, Exception("uq_doc_kb_sha256_active")),
+                ):
+                    race_resp = await client.post(
+                        f"/api/v1/knowledge-bases/{kb_id}/documents",
+                        headers=headers,
+                        files=[("files", ("race.md", b"# Race content", "text/markdown"))],
+                    )
+                assert race_resp.status_code == 409
+                assert race_resp.json()["error"]["code"] == "DUPLICATE_DOCUMENT"
+                assert len(fake_s3.objects) == 0
+
+                # 4. GET /documents/{doc_id}/chunks returns indexed Qdrant chunks
+                up = await client.post(
+                    f"/api/v1/knowledge-bases/{kb_id}/documents",
+                    headers=headers,
+                    files=[("files", ("notes.md", b"# Chunk Preview Test", "text/markdown"))],
+                )
+                assert up.status_code == 202
+                doc_id = uuid.UUID(up.json()["documents"][0]["id"])
+                await DocumentIndexer(store).index_document_chunks(
+                    document_id=doc_id,
+                    knowledge_base_id=uuid.UUID(kb_id),
+                    document_name="notes.md",
+                    is_enabled=True,
+                    doc_metadata={},
+                    chunks=[
+                        DocumentChunk(
+                            chunk_index=0,
+                            text="Chunk preview body text.",
+                            page_numbers=[1],
+                            headings=["Preview"],
+                            token_count=4,
+                        )
+                    ],
+                )
+                chunks_resp = await client.get(
+                    f"/api/v1/documents/{doc_id}/chunks",
+                    headers=headers,
+                )
+                assert chunks_resp.status_code == 200
+                body = chunks_resp.json()
+                assert body["total"] == 1
+                assert body["items"][0]["content"] == "Chunk preview body text."
+        finally:
+            store.close()

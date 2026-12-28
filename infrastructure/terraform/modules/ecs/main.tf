@@ -1,5 +1,5 @@
 # ==============================================================================
-# ECS Fargate Module: ALB + API (2vCPU/4GB On-Demand) + Frontend (On-Demand)
+# ECS Fargate Module: ALB + API (1vCPU/2GB On-Demand) + Frontend (On-Demand)
 # + Worker (2vCPU/8GB FARGATE_SPOT, SQS Auto-Scaled 0->N with in-flight guard)
 # Cost-tuned for ephemeral <= 3-hour demo sessions under the $1.15 USD budget cap.
 # ==============================================================================
@@ -28,7 +28,10 @@ variable "qdrant_url" {
   default = ""
 }
 variable "bedrock_model_id" { type = string }
+variable "bedrock_helper_model_id" { type = string }
+variable "bedrock_embedding_model_id" { type = string }
 variable "bedrock_rerank_model_id" { type = string }
+variable "llm_reasoning_effort" { type = string }
 variable "bedrock_region" { type = string }
 variable "admin_email" { type = string }
 variable "worker_max_count" { type = number }
@@ -48,8 +51,19 @@ locals {
     ] : [
     "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_model_id}",
   ]
-  bedrock_rerank_iam_resource = startswith(var.bedrock_rerank_model_id, "arn:") ? var.bedrock_rerank_model_id : "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_rerank_model_id}"
-  qdrant_url                  = trimsuffix(trimspace(var.qdrant_url), "/")
+
+  bedrock_helper_is_inference_profile = can(regex("^(us|eu|apac|global)\\.", var.bedrock_helper_model_id))
+  bedrock_helper_foundation_model_id  = replace(var.bedrock_helper_model_id, "/^(us|eu|apac|global)\\./", "")
+  bedrock_helper_iam_resources = local.bedrock_helper_is_inference_profile ? [
+    "arn:aws:bedrock:${var.bedrock_region}:${data.aws_caller_identity.current.account_id}:inference-profile/${var.bedrock_helper_model_id}",
+    "arn:aws:bedrock:*::foundation-model/${local.bedrock_helper_foundation_model_id}",
+    ] : [
+    "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_helper_model_id}",
+  ]
+
+  bedrock_embedding_iam_resource = startswith(var.bedrock_embedding_model_id, "arn:") ? var.bedrock_embedding_model_id : "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_embedding_model_id}"
+  bedrock_rerank_iam_resource    = startswith(var.bedrock_rerank_model_id, "arn:") ? var.bedrock_rerank_model_id : "arn:aws:bedrock:${var.bedrock_region}::foundation-model/${var.bedrock_rerank_model_id}"
+  qdrant_url                     = trimsuffix(trimspace(var.qdrant_url), "/")
 }
 
 resource "aws_cloudwatch_log_group" "api" {
@@ -159,10 +173,11 @@ resource "aws_iam_role_policy" "api_task" {
           "bedrock:InvokeModel",
           "bedrock:InvokeModelWithResponseStream"
         ]
-        Resource = concat(
+        Resource = distinct(concat(
           local.bedrock_iam_resources,
-          [local.bedrock_rerank_iam_resource]
-        )
+          local.bedrock_helper_iam_resources,
+          [local.bedrock_embedding_iam_resource, local.bedrock_rerank_iam_resource]
+        ))
       },
       {
         Effect   = "Allow"
@@ -173,7 +188,7 @@ resource "aws_iam_role_policy" "api_task" {
   })
 }
 
-# --- Least-Privilege Task IAM Role: Worker (S3 Get/Put + SQS Consume/Visibility/Delete + DLQ Poison Route) ---
+# --- Least-Privilege Task IAM Role: Worker (S3 Get/Put + SQS Consume/DLQ + Bedrock Titan Embed) ---
 
 resource "aws_iam_role" "worker_task" {
   name_prefix = "${var.name_prefix}-worker-task-"
@@ -211,6 +226,11 @@ resource "aws_iam_role_policy" "worker_task" {
         Effect   = "Allow"
         Action   = ["sqs:SendMessage"]
         Resource = [var.sqs_dlq_arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["bedrock:InvokeModel"]
+        Resource = [local.bedrock_embedding_iam_resource]
       }
     ]
   })
@@ -347,8 +367,8 @@ resource "aws_ecs_task_definition" "api" {
   family                   = "${var.name_prefix}-api"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
-  cpu                      = "2048"
-  memory                   = "4096"
+  cpu                      = "1024"
+  memory                   = "2048"
   execution_role_arn       = aws_iam_role.ecs_execution.arn
   task_role_arn            = aws_iam_role.api_task.arn
 
@@ -365,13 +385,21 @@ resource "aws_ecs_task_definition" "api" {
         { name = "RAG_SQS_QUEUE_URL", value = var.sqs_queue_url },
         { name = "RAG_SQS_DLQ_URL", value = var.sqs_dlq_url },
         { name = "RAG_QDRANT_URL", value = local.qdrant_url },
+        { name = "RAG_QDRANT_COLLECTION", value = "chunks_titan_v2_512" },
+        { name = "RAG_EMBEDDING_MODEL", value = var.bedrock_embedding_model_id },
+        { name = "RAG_EMBEDDING_DIM", value = "512" },
+        { name = "RAG_BEDROCK_EMBEDDING_REGION", value = var.bedrock_region },
         { name = "RAG_BEDROCK_MODEL_ID", value = var.bedrock_model_id },
+        { name = "RAG_BEDROCK_HELPER_MODEL_ID", value = var.bedrock_helper_model_id },
+        { name = "RAG_LLM_REASONING_EFFORT", value = var.llm_reasoning_effort },
+        { name = "RAG_LLM_MAX_TOKENS", value = "4096" },
         { name = "RAG_BEDROCK_REGION", value = var.bedrock_region },
         { name = "RAG_RERANKER_MODEL", value = var.bedrock_rerank_model_id },
         { name = "RAG_BEDROCK_RERANK_REGION", value = var.bedrock_region },
         { name = "RAG_RETRIEVAL_CANDIDATES", value = "50" },
-        { name = "RAG_RETRIEVAL_TOP_K", value = "5" },
+        { name = "RAG_RETRIEVAL_TOP_K", value = "10" },
         { name = "RAG_SCORE_THRESHOLD", value = "0.05" },
+        { name = "RAG_CONTEXT_TOKEN_BUDGET", value = "6000" },
         { name = "RAG_DB_POOL_SIZE", value = "5" },
         { name = "RAG_DB_MAX_OVERFLOW", value = "5" },
         { name = "RAG_ADMIN_EMAIL", value = var.admin_email },
@@ -422,6 +450,10 @@ resource "aws_ecs_task_definition" "worker" {
         { name = "RAG_SQS_QUEUE_URL", value = var.sqs_queue_url },
         { name = "RAG_SQS_DLQ_URL", value = var.sqs_dlq_url },
         { name = "RAG_QDRANT_URL", value = local.qdrant_url },
+        { name = "RAG_QDRANT_COLLECTION", value = "chunks_titan_v2_512" },
+        { name = "RAG_EMBEDDING_MODEL", value = var.bedrock_embedding_model_id },
+        { name = "RAG_EMBEDDING_DIM", value = "512" },
+        { name = "RAG_BEDROCK_EMBEDDING_REGION", value = var.bedrock_region },
         { name = "RAG_DB_POOL_SIZE", value = "2" },
         { name = "RAG_DB_MAX_OVERFLOW", value = "2" },
       ]

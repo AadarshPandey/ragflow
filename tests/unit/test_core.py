@@ -8,28 +8,15 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI, Request
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, MockTransport, Response
 
 from backend.config import Settings
 from backend.errors import AppError, error_envelope
 from backend.logging import JsonFormatter, document_id_ctx, job_id_ctx, request_id_ctx
 from backend.main import create_app
-from database.models import (
-    Base,
-    ChatMessage,
-    ChatSession,
-    ChunkMethod,
-    Document,
-    DocumentStatus,
-    IngestionJob,
-    IngestionJobEvent,
-    JobStatus,
-    JobTrigger,
-    KnowledgeBase,
-    MessageRole,
-    User,
-    UserRole,
-)
+from database.models import Base
+from frontend.api_client import APIClient, APIError
+from frontend.formatting import format_superscript_citations
 
 
 class _HealthyDB:
@@ -50,11 +37,13 @@ class _UnhealthyDB:
 
 def test_settings_defaults_and_empty_str_normalization() -> None:
     cfg = Settings(
+        _env_file=None,
         env="test",
         qdrant_api_key="   ",
         s3_endpoint_url="",
         sqs_endpoint_url=" ",
         bedrock_region="  ",
+        bedrock_embedding_region=" ",
         bedrock_rerank_region=" ",
         max_upload_mb=25,
     )
@@ -62,16 +51,28 @@ def test_settings_defaults_and_empty_str_normalization() -> None:
     assert cfg.s3_endpoint_url is None
     assert cfg.sqs_endpoint_url is None
     assert cfg.bedrock_region is None
+    assert cfg.bedrock_embedding_region is None
     assert cfg.bedrock_rerank_region is None
+    assert cfg.aws_region == "us-west-2"
     assert cfg.effective_bedrock_region == cfg.aws_region
+    assert cfg.effective_bedrock_embedding_region == cfg.effective_bedrock_region
     assert cfg.effective_bedrock_rerank_region == cfg.effective_bedrock_region
-    assert cfg.bedrock_model_id == "us.amazon.nova-micro-v1:0"
+    assert cfg.bedrock_model_id == "global.amazon.nova-2-lite-v1:0"
+    assert cfg.bedrock_helper_model_id == "us.amazon.nova-micro-v1:0"
+    assert cfg.llm_reasoning_effort == "low"
+    assert cfg.llm_max_tokens == 4096
     assert cfg.max_upload_bytes == 25 * 1024 * 1024
-    assert cfg.embedding_model == "BAAI/bge-small-en-v1.5"
+    assert cfg.embedding_model == "amazon.titan-embed-text-v2:0"
+    assert cfg.embedding_dim == 512
+    assert cfg.qdrant_collection == "chunks_titan_v2_512"
     assert cfg.sparse_model == "Qdrant/bm25"
     assert cfg.reranker_model == "amazon.rerank-v1:0"
     assert cfg.retrieval_candidates == 50
-    assert cfg.retrieval_top_k == 5
+    assert cfg.retrieval_top_k == 10
+    assert cfg.context_token_budget == 6000
+    assert cfg.max_retrieval_hops == 2
+    assert cfg.neighbor_window == 1
+    assert cfg.aggregation_top_k == 25
     assert cfg.score_threshold == 0.05
     assert cfg.db_pool_size == 5
     assert cfg.db_max_overflow == 5
@@ -179,31 +180,12 @@ def test_orm_metadata_contains_all_tables() -> None:
         "chat_sessions",
         "chat_messages",
     }
-    assert expected.issubset(set(Base.metadata.tables.keys()))
-    assert UserRole.ADMIN.value == "admin"
-    assert ChunkMethod.GENERAL.value == "general"
-    assert DocumentStatus.INDEXED.value == "indexed"
-    assert JobStatus.DEAD_LETTERED.value == "dead_lettered"
-    assert JobTrigger.REAPER.value == "reaper"
-    assert MessageRole.ASSISTANT.value == "assistant"
-    # Ensure classes import cleanly
-    assert all(
-        cls is not None
-        for cls in (
-            User,
-            KnowledgeBase,
-            Document,
-            IngestionJob,
-            IngestionJobEvent,
-            ChatSession,
-            ChatMessage,
-        )
-    )
+    assert expected == set(Base.metadata.tables.keys())
 
 
 @pytest.mark.asyncio
 async def test_health_live_and_ready_endpoints() -> None:
-    settings = Settings(env="test", load_models_on_startup=False)
+    settings = Settings(_env_file=None, env="test", load_models_on_startup=False)
     app = create_app(settings)
 
     @app.get("/api/v1/test-error")
@@ -227,7 +209,13 @@ async def test_health_live_and_ready_endpoints() -> None:
         assert ready.json()["status"] == "ready"
         assert ready.json()["checks"]["postgres"]["status"] == "ok"
         assert ready.json()["checks"]["bedrock"]["status"] == "configured"
-        assert ready.json()["checks"]["bedrock"]["model_id"] == "us.amazon.nova-micro-v1:0"
+        assert ready.json()["checks"]["bedrock"]["model_id"] == "global.amazon.nova-2-lite-v1:0"
+        assert ready.json()["checks"]["bedrock"]["helper_model_id"] == "us.amazon.nova-micro-v1:0"
+        assert ready.json()["checks"]["bedrock"]["reasoning_effort"] == "low"
+        assert (
+            ready.json()["checks"]["bedrock"]["embedding_model_id"]
+            == "amazon.titan-embed-text-v2:0"
+        )
         assert ready.json()["checks"]["bedrock"]["rerank_model_id"] == "amazon.rerank-v1:0"
         assert ready.json()["checks"]["bedrock"]["rerank_region"] == "us-west-2"
 
@@ -251,7 +239,8 @@ async def test_health_live_and_ready_endpoints() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_middleware_enforces_auth_limit_behind_alb() -> None:
+async def test_rate_limit_middleware_enforces_auth_limit_and_blocks_xff_spoofing() -> None:
+    """Rightmost ALB X-Forwarded-For IP is enforced even when clients spoof the leftmost IP."""
     from backend.middleware import RateLimitMiddleware
 
     mini = FastAPI()
@@ -268,13 +257,28 @@ async def test_rate_limit_middleware_enforces_auth_limit_behind_alb() -> None:
         return {"ok": "true"}
 
     async with AsyncClient(transport=ASGITransport(app=mini), base_url="http://test") as client:
-        headers = {"X-Forwarded-For": "203.0.113.10, 10.20.1.5"}
-        assert (await client.post("/api/v1/auth/login", headers=headers)).status_code == 200
-        assert (await client.post("/api/v1/auth/login", headers=headers)).status_code == 200
-        limited = await client.post("/api/v1/auth/login", headers=headers)
+        # Attacker rotates fake leftmost IP while AWS ALB appends the real peer IP on the right
+        r1 = await client.post(
+            "/api/v1/auth/login", headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.10"}
+        )
+        r2 = await client.post(
+            "/api/v1/auth/login", headers={"X-Forwarded-For": "2.2.2.2, 203.0.113.10"}
+        )
+        limited = await client.post(
+            "/api/v1/auth/login", headers={"X-Forwarded-For": "3.3.3.3, 203.0.113.10"}
+        )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
         assert limited.status_code == 429
         assert limited.json()["error"]["code"] == "RATE_LIMITED"
         assert "Retry-After" in limited.headers
+
+    # Verify stale bucket eviction cleans expired keys
+    mw = RateLimitMiddleware(mini, auth_rpm=2, chat_rpm=2, enabled=True)
+    mw._check_buckets([(("auth", "ip:old"), 2)], now=10.0)
+    assert ("auth", "ip:old") in mw._buckets
+    mw._prune_stale_buckets(window_start=100.0)
+    assert ("auth", "ip:old") not in mw._buckets
 
 
 @pytest.mark.asyncio
@@ -369,7 +373,101 @@ async def test_api_reaper_loop_runs_and_stops_cleanly() -> None:
 def test_estimate_query_cost_usd() -> None:
     from backend.services.chat_service import estimate_query_cost_usd
 
-    cost = estimate_query_cost_usd(prompt_tokens=1000, completion_tokens=500, rerank_called=True)
-    # 1000 * 0.035/1M (0.000035) + 500 * 0.14/1M (0.000070) + rerank (0.001) = 0.001105
-    assert cost == pytest.approx(0.001105)
+    # Nova 2 Lite (1000 in * $0.30/1M + 500 out * $2.50/1M = 0.00155) + Nova Micro helper
+    # (200 in * $0.035/1M + 100 out * $0.14/1M = 0.000021) + Titan embed (50 * $0.02/1M = 0.000001)
+    # + rerank (0.001) = 0.002572
+    cost = estimate_query_cost_usd(
+        prompt_tokens=1000,
+        completion_tokens=500,
+        rerank_called=True,
+        helper_prompt_tokens=200,
+        helper_completion_tokens=100,
+        embedding_tokens=50,
+    )
+    assert cost == pytest.approx(0.002572)
+
+    # Nova Micro override uses Nova Micro rates
+    micro_cost = estimate_query_cost_usd(
+        prompt_tokens=1000,
+        completion_tokens=500,
+        rerank_called=True,
+        answer_model_id="us.amazon.nova-micro-v1:0",
+    )
+    assert micro_cost == pytest.approx(0.001105)
+    # Multi-query rerank charges per rerank unit; rerank_called=False charges $0 regardless
+    multi_rerank_cost = estimate_query_cost_usd(
+        prompt_tokens=1000,
+        completion_tokens=500,
+        rerank_called=True,
+        rerank_query_count=4,
+    )
+    assert multi_rerank_cost == pytest.approx(0.00555)
+    assert (
+        estimate_query_cost_usd(
+            prompt_tokens=0, completion_tokens=0, rerank_called=False, rerank_query_count=4
+        )
+        == 0.0
+    )
     assert estimate_query_cost_usd(prompt_tokens=0, completion_tokens=0, rerank_called=False) == 0.0
+
+
+def test_chat_citation_formatter_escapes_raw_html_xss() -> None:
+    """Raw HTML echoed from untrusted documents must be escaped while preserving <sup>[n]</sup>."""
+    raw = 'Policy says <img src=x onerror="alert(1)"> & <script>evil()</script> applies [1][2].'
+    formatted = format_superscript_citations(raw)
+    assert "<img" not in formatted
+    assert "<script>" not in formatted
+    assert "&lt;img" in formatted
+    assert "&lt;script&gt;" in formatted
+    assert "<sup>[1]</sup><sup>[2]</sup>" in formatted
+
+
+def test_frontend_api_client_sse_streaming_and_errors() -> None:
+    """APIClient parses multi-event SSE frames and translates HTTP error envelopes to APIError."""
+    sse_body = (
+        'event: status\ndata: {"stage":"retrieval","message":"Searching..."}\n\n'
+        'event: token\ndata: {"token":"Hello "}\n\n'
+        'event: token\ndata: {"token":"world [1]."}\n\n'
+        'event: citations\ndata: {"message_id":"m1","answer":"Hello world [1].","citations":[]}\n\n'
+    )
+
+    def _handler(request: Any) -> Response:
+        if request.url.path.endswith("/messages/stream"):
+            assert request.headers["authorization"] == "Bearer test-jwt"
+            return Response(200, headers={"content-type": "text/event-stream"}, text=sse_body)
+        return Response(
+            401,
+            json={
+                "error": {
+                    "code": "TOKEN_EXPIRED",
+                    "message": "Access token has expired.",
+                    "details": {},
+                }
+            },
+        )
+
+    client = APIClient(
+        base_url="http://api.test/api/v1",
+        token="test-jwt",
+        transport=MockTransport(_handler),
+    )
+    events = list(client.stream_chat_message("sess-1", "What is up?"))
+    assert [name for name, _ in events] == ["status", "token", "token", "citations"]
+    assert "".join(p["token"] for name, p in events if name == "token") == "Hello world [1]."
+    assert events[-1][1]["message_id"] == "m1"
+
+    with pytest.raises(APIError) as exc_info:
+        client.list_kbs()
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.code == "TOKEN_EXPIRED"
+
+
+@pytest.mark.asyncio
+async def test_truncate_all_tables_refuses_non_test_database() -> None:
+    from types import SimpleNamespace
+
+    from tests.unit.conftest import truncate_all_tables
+
+    fake_db = SimpleNamespace(engine=SimpleNamespace(url=SimpleNamespace(database="rag")))
+    with pytest.raises(RuntimeError, match=r"\*_test"):
+        await truncate_all_tables(fake_db)  # type: ignore[arg-type]

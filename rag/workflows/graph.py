@@ -15,41 +15,51 @@ from rag.llm import extract_message_text
 from rag.retriever import HybridRerankRetriever
 from rag.workflows.nodes import (
     RAGWorkflowNodes,
-    route_after_input,
+    make_route_after_retrieval,
+    route_after_evidence_check,
     route_after_rerank,
-    route_after_retrieval,
 )
 from rag.workflows.state import RAGState
 
 
-def build_rag_graph(nodes: RAGWorkflowNodes) -> CompiledStateGraph[Any, Any, Any, Any]:
-    """Compile the declarative LangGraph StateGraph for the RAG pipeline."""
+def build_rag_graph(
+    nodes: RAGWorkflowNodes,
+    *,
+    max_hops: int = 2,
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """Compile the fast-path-first, single-rerank LangGraph StateGraph for RAG."""
     builder: StateGraph[RAGState] = StateGraph(RAGState)
     builder.add_node("query_input", nodes.query_input)
-    builder.add_node("query_rewrite", nodes.query_rewrite)
+    builder.add_node("query_planner", nodes.query_planner)
     builder.add_node("hybrid_retrieval", nodes.hybrid_retrieval)
+    builder.add_node("evidence_check", nodes.evidence_check)
     builder.add_node("rerank", nodes.rerank)
+    builder.add_node("neighbor_expand", nodes.neighbor_expand)
     builder.add_node("no_context", nodes.no_context)
     builder.add_node("context_builder", nodes.context_builder)
+    builder.add_node("calculation_check", nodes.calculation_check)
     builder.add_node("answer_generation", nodes.answer_generation)
     builder.add_node("response_formatter", nodes.response_formatter)
 
     builder.add_edge(START, "query_input")
-    builder.add_conditional_edges(
-        "query_input",
-        route_after_input,
-        {
-            "query_rewrite": "query_rewrite",
-            "hybrid_retrieval": "hybrid_retrieval",
-        },
-    )
-    builder.add_edge("query_rewrite", "hybrid_retrieval")
+    builder.add_edge("query_input", "query_planner")
+    builder.add_edge("query_planner", "hybrid_retrieval")
     builder.add_conditional_edges(
         "hybrid_retrieval",
-        route_after_retrieval,
+        make_route_after_retrieval(max_hops=max_hops),
         {
+            "evidence_check": "evidence_check",
             "rerank": "rerank",
+            "context_builder": "context_builder",
             "no_context": "no_context",
+        },
+    )
+    builder.add_conditional_edges(
+        "evidence_check",
+        route_after_evidence_check,
+        {
+            "hybrid_retrieval": "hybrid_retrieval",
+            "rerank": "rerank",
         },
     )
     builder.add_conditional_edges(
@@ -57,12 +67,14 @@ def build_rag_graph(nodes: RAGWorkflowNodes) -> CompiledStateGraph[Any, Any, Any
         route_after_rerank,
         {
             "response_formatter": "response_formatter",
-            "context_builder": "context_builder",
+            "neighbor_expand": "neighbor_expand",
             "no_context": "no_context",
         },
     )
+    builder.add_edge("neighbor_expand", "context_builder")
     builder.add_edge("no_context", END)
-    builder.add_edge("context_builder", "answer_generation")
+    builder.add_edge("context_builder", "calculation_check")
+    builder.add_edge("calculation_check", "answer_generation")
     builder.add_edge("answer_generation", "response_formatter")
     builder.add_edge("response_formatter", END)
     return builder.compile()
@@ -77,14 +89,19 @@ class RAGWorkflow:
         settings: Settings,
         retriever: HybridRerankRetriever,
         llm: BaseChatModel,
+        helper_llm: BaseChatModel | None = None,
     ) -> None:
         self._settings = settings
         self._nodes = RAGWorkflowNodes(
             settings=settings,
             retriever=retriever,
             llm=llm,
+            helper_llm=helper_llm,
         )
-        self._graph = build_rag_graph(self._nodes)
+        self._graph = build_rag_graph(
+            self._nodes,
+            max_hops=settings.max_retrieval_hops,
+        )
 
     @property
     def graph(self) -> CompiledStateGraph[Any, Any, Any, Any]:
@@ -97,10 +114,11 @@ class RAGWorkflow:
         return cast(RAGState, result)
 
     async def astream_events(self, initial_state: RAGState) -> AsyncIterator[tuple[str, Any]]:
-        """Execute the same compiled LangGraph with modern v2 multi-mode streaming.
+        """Execute the compiled LangGraph with modern v2 multi-mode streaming.
 
         Streams ``("status", ...)``, ``("token", ...)``, ``("error", ...)``, and ``("final", ...)``
-        events while strictly isolating ``answer_generation`` tokens from ``query_rewrite``.
+        events while strictly isolating ``answer_generation`` final text tokens from
+        ``query_planner``, ``evidence_check``, and Nova 2 Lite ``reasoningContent`` blocks.
         """
         final_state: RAGState = dict(initial_state)  # type: ignore[assignment]
         streamed_any_token = False

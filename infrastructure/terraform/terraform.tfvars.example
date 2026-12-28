@@ -1,9 +1,12 @@
 # Copy to terraform.tfvars (never commit real secrets or terraform.tfvars!)
 project_name        = "rag-platform"
 environment         = "demo"
-aws_region          = "us-west-2"
-bedrock_model_id        = "us.amazon.nova-micro-v1:0"
-bedrock_rerank_model_id = "amazon.rerank-v1:0"
+aws_region                 = "us-west-2"
+bedrock_model_id           = "global.amazon.nova-2-lite-v1:0"
+bedrock_helper_model_id    = "us.amazon.nova-micro-v1:0"
+bedrock_embedding_model_id = "amazon.titan-embed-text-v2:0"
+bedrock_rerank_model_id    = "amazon.rerank-v1:0"
+llm_reasoning_effort       = "low"
 # Optional: override if calling Bedrock in a different region than aws_region
 # bedrock_region    = "us-west-2"
 budget_limit_usd        = 1.15 # Monthly AWS Budgets alert cap ($1.15 USD) for ephemeral <= 3-hour sessions

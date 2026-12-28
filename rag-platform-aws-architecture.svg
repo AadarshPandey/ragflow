@@ -114,8 +114,8 @@
 
           <!-- Cost Box -->
           <rect x="1184" y="932" width="396" height="50" rx="8" fill="#064e3b" fill-opacity="0.45" stroke="#10b981" stroke-width="1.2"/>
-          <text x="1198" y="953" font-size="11.5" font-weight="700" fill="#6ee7b7">Est. Session Cost: ~$0.51–$0.67 / 3-hr Demo Session</text>
-          <text x="1198" y="971" font-size="9.6" fill="#a7f3d0">Budget Cap: $1.15 • On-Demand API/FE • Spot Worker • Qdrant Free ($0)</text>
+          <text x="1198" y="953" font-size="11.5" font-weight="700" fill="#6ee7b7">Est. Session Cost: ~$0.47–$0.68 / 3-hr Demo Session</text>
+          <text x="1198" y="971" font-size="9.6" fill="#a7f3d0">Budget Cap: $1.15 • Slim 1vCPU API • Spot Worker • Qdrant Free ($0)</text>
         </g>
 
         <!-- ==================== FLOW EDGES (Clean Non-Overlapping Gutters) ==================== -->
@@ -242,7 +242,7 @@
           <text x="60" y="29" font-size="12" font-weight="700" fill="#f8fafc">Streamlit Frontend</text>
           <text x="208" y="29" font-size="9.5" font-weight="600" fill="#fb923c" class="font-mono">:8501</text>
           <text x="60" y="44" font-size="9.4" fill="#94a3b8" class="font-mono">0.5 vCPU / 1 GB • On-Demand • ecs-frontend-sg</text>
-          <text x="12" y="68" font-size="9.3" fill="#cbd5e1">Pages: Knowledge Bases • Documents • Chat (SSE) • Admin</text>
+          <text x="12" y="68" font-size="9.0" fill="#cbd5e1">Pages: KBs • Docs (Inspector) • Chat (Async SSE) • Admin</text>
         </g>
 
         <g transform="translate(544, 324)">
@@ -253,8 +253,8 @@
           </svg>
           <text x="60" y="27" font-size="12" font-weight="700" fill="#f8fafc">FastAPI Backend</text>
           <text x="208" y="27" font-size="9.5" font-weight="600" fill="#fb923c" class="font-mono">:8000</text>
-          <text x="60" y="42" font-size="9.2" fill="#94a3b8" class="font-mono">2 vCPU / 4 GB • On-Demand • pool 5+5 • rollback</text>
-          <text x="12" y="64" font-size="9.1" fill="#cbd5e1" class="font-mono">BGE-small • BM25 (50) • LangGraph • Reaper (60s)</text>
+          <text x="60" y="42" font-size="9.2" fill="#94a3b8" class="font-mono">1 vCPU / 2 GB • On-Demand • pool 5+5 • rollback</text>
+          <text x="12" y="64" font-size="8.9" fill="#cbd5e1" class="font-mono">Slim • BM25 • LangGraph (8q + Clock) • Reaper</text>
         </g>
 
         <g transform="translate(544, 416)">
@@ -266,7 +266,7 @@
           <text x="60" y="29" font-size="12" font-weight="700" fill="#f8fafc">Ingestion Worker</text>
           <text x="200" y="29" font-size="9.5" font-weight="600" fill="#d8b4fe" class="font-mono">0 → 2 (Spot)</text>
           <text x="60" y="44" font-size="9.2" fill="#94a3b8" class="font-mono">2 vCPU / 8 GB • pool 2+2 • ecs-worker-sg (0 in)</text>
-          <text x="12" y="67" font-size="9.3" fill="#cbd5e1" class="font-mono">Docling OCR/Tables • HybridChunker • BGE + BM25</text>
+          <text x="12" y="67" font-size="9.3" fill="#cbd5e1" class="font-mono">Docling OCR/Tables • tiktoken • Titan V2 + BM25</text>
         </g>
 
         <g transform="translate(468, 584)">
@@ -333,9 +333,9 @@
           <svg x="19" y="23" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9">
             <path d="M12 2a7 7 0 017 7c0 2.5-1.3 4.7-3.3 6l-.7 3H9l-.7-3A7 7 0 0112 2z"/><path d="M9 21h6"/>
           </svg>
-          <text x="60" y="30" font-size="12" font-weight="700" fill="#f8fafc">Amazon Bedrock (LLM + Rerank)</text>
-          <text x="60" y="45" font-size="9.2" fill="#5eead4" class="font-mono">nova-micro + amazon.rerank-v1:0 (us-west-2)</text>
-          <text x="12" y="69" font-size="9.2" fill="#cbd5e1" class="font-mono">Serverless SigV4 • Converse / Stream + Rerank • 128K ctx</text>
+          <text x="60" y="30" font-size="12" font-weight="700" fill="#f8fafc">Amazon Bedrock (Full Serverless)</text>
+          <text x="60" y="45" font-size="9.1" fill="#5eead4" class="font-mono">Nova 2 Lite + Micro • Titan V2 • Rerank 1.0</text>
+          <text x="12" y="69" font-size="9.1" fill="#cbd5e1" class="font-mono">us-west-2 SigV4 • Converse/Stream + Embed 512d + Rerank</text>
         </g>
 
         <g transform="translate(1190, 448)">
@@ -382,8 +382,8 @@
           <text x="54" y="43" font-size="9.2" fill="#fca5a5" class="font-mono">Least-Privilege Boundaries</text>
           <text x="12" y="70" font-size="9" fill="#cbd5e1" class="font-mono">1. ragflow-github-terraform-deployer</text>
           <text x="12" y="87" font-size="9" fill="#cbd5e1" class="font-mono">2. ecs-execution (ECR/Logs/Secrets)</text>
-          <text x="12" y="104" font-size="9" fill="#cbd5e1" class="font-mono">3. api-task (S3, SQS, Bedrock)</text>
-          <text x="12" y="121" font-size="9" fill="#cbd5e1" class="font-mono">4. worker-task (S3, SQS only)</text>
+          <text x="12" y="104" font-size="9" fill="#cbd5e1" class="font-mono">3. api-task (S3, SQS, Bedrock 4x)</text>
+          <text x="12" y="121" font-size="9" fill="#cbd5e1" class="font-mono">4. worker-task (S3, SQS, Titan V2)</text>
         </g>
 
         <g transform="translate(306, 830)">

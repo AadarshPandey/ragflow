@@ -18,11 +18,11 @@ with st.expander("Create New Knowledge Base", expanded=False), st.form("create_k
     col1, col2, col3 = st.columns(3)
     chunk_method = col1.selectbox("Chunk Method", ["general", "presentation", "table", "qa", "one"])
     chunk_max_tokens = col2.number_input(
-        "Max Tokens / Chunk", min_value=64, max_value=512, value=448
+        "Max Tokens / Chunk", min_value=64, max_value=1024, value=448
     )
     retrieval_candidates = col3.number_input("RRF Candidates", min_value=5, max_value=100, value=50)
     col4, col5 = st.columns(2)
-    retrieval_top_k = col4.number_input("Final Top-K", min_value=1, max_value=30, value=5)
+    retrieval_top_k = col4.number_input("Final Top-K", min_value=1, max_value=30, value=10)
     score_threshold = col5.slider("Reranker Threshold", 0.0, 1.0, 0.05, 0.01)
 
     if st.form_submit_button("Create Knowledge Base", type="primary"):

@@ -73,7 +73,7 @@ class IngestionReaper:
                 ).scalar_one()
             )
             if not acquired:
-                logger.debug("Reaper skipped tick; another worker holds the advisory lock")
+                logger.debug("Reaper skipped tick; another API instance holds the advisory lock")
                 return ReaperReport(lock_acquired=False)
 
             try:

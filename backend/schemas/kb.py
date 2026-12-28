@@ -15,9 +15,9 @@ class KnowledgeBaseCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str | None = None
     chunk_method: ChunkMethod = ChunkMethod.GENERAL
-    chunk_max_tokens: int = Field(default=448, ge=64, le=512)
+    chunk_max_tokens: int = Field(default=448, ge=64, le=1024)
     retrieval_candidates: int = Field(default=50, ge=5, le=100)
-    retrieval_top_k: int = Field(default=5, ge=1, le=30)
+    retrieval_top_k: int = Field(default=10, ge=1, le=30)
     score_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
 
 
@@ -25,7 +25,7 @@ class KnowledgeBaseUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
     chunk_method: ChunkMethod | None = None
-    chunk_max_tokens: int | None = Field(default=None, ge=64, le=512)
+    chunk_max_tokens: int | None = Field(default=None, ge=64, le=1024)
     retrieval_candidates: int | None = Field(default=None, ge=5, le=100)
     retrieval_top_k: int | None = Field(default=None, ge=1, le=30)
     score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -75,6 +75,7 @@ class RetrievalTestResponse(BaseModel):
     query: str
     mode: str
     candidates_considered: int
+    effective_score_threshold: float
     chunks: list[RetrievalTestChunk]
     retrieval_ms: float
     rerank_ms: float

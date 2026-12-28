@@ -11,7 +11,7 @@ variable "environment" {
 }
 
 variable "aws_region" {
-  description = "AWS region (us-west-2 provides Amazon Nova Micro, Amazon Rerank 1.0, and low Fargate Spot pricing)."
+  description = "AWS region (us-west-2 hosts Amazon Nova 2 Lite, Nova Micro, Titan Embed V2, Rerank 1.0, and low Fargate Spot pricing)."
   type        = string
   default     = "us-west-2"
 }
@@ -71,15 +71,38 @@ variable "image_tag" {
 }
 
 variable "bedrock_model_id" {
-  description = "Amazon Bedrock foundation model or cross-region inference profile ID invoked via the Converse API."
+  description = "Primary Amazon Bedrock answer model or cross-region inference profile ID invoked via the Converse API."
+  type        = string
+  default     = "global.amazon.nova-2-lite-v1:0"
+}
+
+variable "bedrock_helper_model_id" {
+  description = "Fast deterministic Amazon Bedrock helper model ID for query planning and conditional Hop-2 evidence checks."
   type        = string
   default     = "us.amazon.nova-micro-v1:0"
+}
+
+variable "bedrock_embedding_model_id" {
+  description = "Serverless Amazon Bedrock dense embedding model ID (512d normalized) invoked by both API and ingestion worker."
+  type        = string
+  default     = "amazon.titan-embed-text-v2:0"
 }
 
 variable "bedrock_rerank_model_id" {
   description = "Amazon Bedrock reranker foundation model ID or ARN invoked via the Bedrock Agent Runtime Rerank API."
   type        = string
   default     = "amazon.rerank-v1:0"
+}
+
+variable "llm_reasoning_effort" {
+  description = "Extended reasoning effort for Amazon Nova 2 Lite (off, low, medium, or high)."
+  type        = string
+  default     = "low"
+
+  validation {
+    condition     = contains(["off", "low", "medium", "high"], var.llm_reasoning_effort)
+    error_message = "llm_reasoning_effort must be one of: off, low, medium, high."
+  }
 }
 
 variable "bedrock_region" {

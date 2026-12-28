@@ -29,6 +29,7 @@ from backend.schemas.kb import (
 )
 from backend.services.kb_service import KnowledgeBaseService
 from database.models import User
+from rag.embeddings import EmbeddingUnavailableError
 from rag.reranker import RerankerUnavailableError
 from rag.retriever import HybridRerankRetriever
 from storage.s3_client import S3StorageClient
@@ -122,17 +123,24 @@ async def retrieval_test(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
+    effective_threshold = (
+        kb.score_threshold if payload.score_threshold is None else payload.score_threshold
+    )
     try:
         result = await retriever.retrieve_and_rerank(
             query=payload.query,
             kb_ids=[kb.id],
             candidate_k=payload.retrieval_candidates or kb.retrieval_candidates,
             top_k=payload.top_k or kb.retrieval_top_k,
-            score_threshold=(
-                kb.score_threshold if payload.score_threshold is None else payload.score_threshold
-            ),
+            score_threshold=effective_threshold,
             metadata_filter=payload.metadata_filter,
         )
+    except EmbeddingUnavailableError as exc:
+        raise AppError(
+            code="EMBEDDING_UNAVAILABLE",
+            message=str(exc),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from exc
     except RerankerUnavailableError as exc:
         raise AppError(
             code="RERANKER_UNAVAILABLE",
@@ -143,6 +151,7 @@ async def retrieval_test(
         query=result.query,
         mode=result.mode,
         candidates_considered=result.candidates_considered,
+        effective_score_threshold=effective_threshold,
         chunks=[
             RetrievalTestChunk(
                 chunk_id=c.chunk_id,

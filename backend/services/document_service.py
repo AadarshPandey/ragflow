@@ -12,6 +12,7 @@ from typing import Any
 
 import filetype
 from fastapi import UploadFile, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import Settings
@@ -248,26 +249,48 @@ class DocumentService:
                     details={"bucket": exc.bucket, "region": self._settings.aws_region},
                 ) from exc
 
+        # Capture identifiers before DB commit/rollback (rollback expires ORM attributes)
+        kb_id = kb.id
+        doc_prefix = S3StorageClient.build_document_prefix(kb_id, doc_id)
+
         # Transactional outbox-lite: persist document + job in one DB tx, then send to SQS
-        doc = await self._docs.create(
-            doc_id=doc_id,
-            knowledge_base_id=kb.id,
-            uploaded_by=user.id,
-            filename=filename,
-            mime_type=mime_type,
-            size_bytes=total_bytes,
-            sha256=sha256_hex,
-            s3_original_key=s3_key,
-            status=DocumentStatus.QUEUED,
-        )
-        job = await self._jobs.create(
-            document_id=doc.id,
-            attempt=1,
-            trigger=JobTrigger.UPLOAD,
-        )
-        await self._jobs.add_event(job.id, stage="queued", message="Document uploaded and queued")
-        await self._kbs.refresh_counters(kb.id)
-        await self._session.commit()
+        try:
+            doc = await self._docs.create(
+                doc_id=doc_id,
+                knowledge_base_id=kb_id,
+                uploaded_by=user.id,
+                filename=filename,
+                mime_type=mime_type,
+                size_bytes=total_bytes,
+                sha256=sha256_hex,
+                s3_original_key=s3_key,
+                status=DocumentStatus.QUEUED,
+            )
+            job = await self._jobs.create(
+                document_id=doc.id,
+                attempt=1,
+                trigger=JobTrigger.UPLOAD,
+            )
+            await self._jobs.add_event(
+                job.id, stage="queued", message="Document uploaded and queued"
+            )
+            await self._kbs.refresh_counters(kb_id)
+            await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            try:
+                await self._s3.delete_prefix(doc_prefix)
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "Failed cleaning up S3 object after duplicate upload race for %s: %s",
+                    s3_key,
+                    cleanup_exc,
+                )
+            raise AppError(
+                code="DUPLICATE_DOCUMENT",
+                message="An identical file already exists in this knowledge base.",
+                status_code=status.HTTP_409_CONFLICT,
+            ) from exc
 
         await self._dispatch_ingestion_message(kb=kb, doc=doc, job=job)
         await self._session.refresh(doc)

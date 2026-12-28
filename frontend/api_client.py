@@ -35,15 +35,21 @@ class APIClient:
         base_url: str | None = None,
         token: str | None = None,
         timeout: float = 60.0,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = (
-            base_url
-            or os.getenv("RAG_API_BASE_URL")
-            or os.getenv("API_BASE_URL")
-            or "http://localhost:8000/api/v1"
+            base_url or os.getenv("RAG_API_BASE_URL") or "http://localhost:8000/api/v1"
         ).rstrip("/")
         self.token = token
         self.timeout = timeout
+        self._transport = transport
+
+    def _client(self, timeout: float | None = None, **kwargs: Any) -> httpx.Client:
+        return httpx.Client(
+            timeout=self.timeout if timeout is None else timeout,
+            transport=self._transport,
+            **kwargs,
+        )
 
     def _headers(self) -> dict[str, str]:
         headers: dict[str, str] = {"Accept": "application/json"}
@@ -76,12 +82,12 @@ class APIClient:
         return response.json()
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        with httpx.Client(timeout=self.timeout) as client:
+        with self._client() as client:
             resp = client.get(f"{self.base_url}{path}", headers=self._headers(), params=params)
         return self._handle_response(resp)
 
     def post(self, path: str, json_body: dict[str, Any] | None = None) -> Any:
-        with httpx.Client(timeout=self.timeout) as client:
+        with self._client() as client:
             resp = client.post(
                 f"{self.base_url}{path}",
                 headers=self._headers(),
@@ -90,7 +96,7 @@ class APIClient:
         return self._handle_response(resp)
 
     def patch(self, path: str, json_body: dict[str, Any] | None = None) -> Any:
-        with httpx.Client(timeout=self.timeout) as client:
+        with self._client() as client:
             resp = client.patch(
                 f"{self.base_url}{path}",
                 headers=self._headers(),
@@ -99,12 +105,12 @@ class APIClient:
         return self._handle_response(resp)
 
     def delete(self, path: str) -> Any:
-        with httpx.Client(timeout=self.timeout) as client:
+        with self._client() as client:
             resp = client.delete(f"{self.base_url}{path}", headers=self._headers())
         return self._handle_response(resp)
 
     def health_ready(self) -> dict[str, Any]:
-        with httpx.Client(timeout=5.0) as client:
+        with self._client(timeout=5.0) as client:
             resp = client.get(f"{self.base_url}/health/ready")
             try:
                 data: dict[str, Any] = resp.json()
@@ -148,7 +154,7 @@ class APIClient:
         files: list[tuple[str, bytes, str]],
     ) -> dict[str, Any]:
         multipart = [("files", (name, data, mime)) for name, data, mime in files]
-        with httpx.Client(timeout=max(self.timeout, 120.0)) as client:
+        with self._client(timeout=max(self.timeout, 120.0)) as client:
             resp = client.post(
                 f"{self.base_url}/knowledge-bases/{kb_id}/documents",
                 headers=self._headers(),
@@ -195,7 +201,7 @@ class APIClient:
         return dict(self.get(f"/documents/{doc_id}/chunks", {"page": page, "page_size": page_size}))
 
     def get_download_url(self, doc_id: str) -> str:
-        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+        with self._client(timeout=15.0, follow_redirects=False) as client:
             resp = client.get(
                 f"{self.base_url}/documents/{doc_id}/download",
                 headers=self._headers(),
@@ -237,7 +243,7 @@ class APIClient:
         headers = self._headers()
         headers["Accept"] = "text/event-stream"
         with (
-            httpx.Client(timeout=120.0) as client,
+            self._client(timeout=120.0) as client,
             client.stream(
                 "POST",
                 f"{self.base_url}/chat/sessions/{session_id}/messages/stream",

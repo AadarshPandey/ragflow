@@ -128,7 +128,7 @@ class KnowledgeBase(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     embedding_model: Mapped[str] = mapped_column(
-        String(200), default="BAAI/bge-small-en-v1.5", nullable=False
+        String(200), default="amazon.titan-embed-text-v2:0", nullable=False
     )
     chunk_method: Mapped[ChunkMethod] = mapped_column(
         Enum(ChunkMethod, name="chunk_method", values_callable=_enum_values),
@@ -137,7 +137,7 @@ class KnowledgeBase(Base):
     )
     chunk_max_tokens: Mapped[int] = mapped_column(Integer, default=448, nullable=False)
     retrieval_candidates: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
-    retrieval_top_k: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    retrieval_top_k: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     score_threshold: Mapped[float] = mapped_column(Float, default=0.05, nullable=False)
     document_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

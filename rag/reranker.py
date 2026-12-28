@@ -20,6 +20,14 @@ logger = logging.getLogger(__name__)
 # One billable Amazon Bedrock Rerank query covers up to 100 document chunks.
 MAX_BEDROCK_RERANK_DOCS = 100
 
+# Amazon Rerank 1.0 outputs calibrated probabilities that can dip to ~0.0005-0.002 on short or
+# paraphrased queries targeting a small passage inside a long multi-topic chunk, while true
+# out-of-domain negatives stay flat around <= 0.00002. Rescue a lone dominant top-1 hit when
+# threshold filtering returns nothing, top1 >= 0.0004, and top1 beats rank-2 by >= 5x.
+_DOMINANT_SIGNAL_MAX_THRESHOLD = 0.1
+_DOMINANT_SIGNAL_MIN_SCORE = 0.0004
+_DOMINANT_SIGNAL_MIN_RATIO = 5.0
+
 _NON_RETRYABLE_RERANK_CODES = frozenset(
     {
         "AccessDeniedException",
@@ -176,14 +184,30 @@ class BedrockDocumentReranker(BaseDocumentCompressor):
             raise bedrock_rerank_error_to_unavailable(exc, self.model_arn) from exc
 
         scored: list[Document] = []
+        all_ranked: list[tuple[float, int]] = []
         for item in ranked:
             idx = int(item["index"])
             score = float(item["relevance_score"])
+            all_ranked.append((score, idx))
             if score >= self.score_threshold:
                 orig = capped[idx]
                 meta = dict(orig.metadata)
                 meta["rerank_score"] = score
                 meta["relevance_score"] = score
+                scored.append(Document(page_content=orig.page_content, metadata=meta))
+
+        if not scored and all_ranked and self.score_threshold <= _DOMINANT_SIGNAL_MAX_THRESHOLD:
+            all_ranked.sort(key=lambda pair: pair[0], reverse=True)
+            top1_score, top1_idx = all_ranked[0]
+            second_score = all_ranked[1][0] if len(all_ranked) >= 2 else 0.0
+            if top1_score >= _DOMINANT_SIGNAL_MIN_SCORE and (
+                len(all_ranked) == 1
+                or top1_score >= max(second_score, 1e-6) * _DOMINANT_SIGNAL_MIN_RATIO
+            ):
+                orig = capped[top1_idx]
+                meta = dict(orig.metadata)
+                meta["rerank_score"] = top1_score
+                meta["relevance_score"] = top1_score
                 scored.append(Document(page_content=orig.page_content, metadata=meta))
 
         scored.sort(key=lambda d: float(d.metadata.get("rerank_score", 0.0)), reverse=True)

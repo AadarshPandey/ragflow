@@ -19,7 +19,7 @@ jobs:
         env:
           POSTGRES_USER: rag
           POSTGRES_PASSWORD: rag
-          POSTGRES_DB: rag
+          POSTGRES_DB: rag_test
         ports:
           - 5432:5432
         options: >-
@@ -45,31 +45,27 @@ jobs:
           uv run ruff format --check .
 
       - name: Mypy static type check
-        run: uv run mypy backend database ingestion messaging rag storage eval scripts
+        run: uv run mypy backend database ingestion messaging rag storage scripts
 
       - name: Run Alembic migrations
         env:
-          RAG_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag
+          RAG_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag_test
         run: uv run alembic upgrade head
 
       - name: Run unit & API test suite with coverage (>= 70%)
         env:
           RAG_ENV: test
-          RAG_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag
+          RAG_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5432/rag_test
           RAG_LOAD_MODELS_ON_STARTUP: "false"
         run: |
           uv run pytest \
             --cov=backend/services \
             --cov=rag \
-            --cov=eval \
             --cov=messaging \
             --cov=storage \
             --cov=ingestion \
             --cov-report=term-missing \
             --cov-fail-under=70
-
-      - name: Run offline synthetic retrieval smoke test
-        run: uv run python -m eval.retrieval --mode offline --output-dir ""
 
   terraform-validate:
     name: Terraform Format & Validate

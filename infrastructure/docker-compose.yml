@@ -60,7 +60,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 4g
+          memory: 2g
     restart: unless-stopped
 
   worker:

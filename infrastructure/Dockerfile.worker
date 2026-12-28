@@ -1,5 +1,5 @@
 # ==============================================================================
-# Dockerfile.worker — Async SQS Ingestion Worker (Docling + BGE-small + BM25)
+# Dockerfile.worker — Async SQS Ingestion Worker (Docling + tiktoken + BM25 + Bedrock Titan V2)
 # Separate dependency group: NO LangGraph, NO langchain-aws, NO FastAPI, NO Streamlit.
 # ==============================================================================
 FROM python:3.12-slim AS builder
@@ -20,20 +20,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project --group worker
 
 ARG BAKE_MODELS=true
-ENV HF_HOME=/opt/models/hf \
-    FASTEMBED_CACHE_PATH=/opt/models/fastembed \
-    DOCLING_ARTIFACTS_PATH=/opt/models/docling
+ENV FASTEMBED_CACHE_PATH=/opt/models/fastembed \
+    DOCLING_ARTIFACTS_PATH=/opt/models/docling \
+    TIKTOKEN_CACHE_DIR=/opt/models/tiktoken
 RUN if [ "$BAKE_MODELS" = "true" ]; then \
-      mkdir -p /opt/models/hf /opt/models/fastembed /opt/models/docling && \
+      mkdir -p /opt/models/fastembed /opt/models/docling /opt/models/tiktoken && \
       /app/.venv/bin/docling-tools models download --output-dir /opt/models/docling && \
       /app/.venv/bin/python -c "\
-from sentence_transformers import SentenceTransformer; \
+import tiktoken; \
 from fastembed import SparseTextEmbedding; \
-SentenceTransformer('BAAI/bge-small-en-v1.5'); \
+tiktoken.get_encoding('cl100k_base'); \
 SparseTextEmbedding('Qdrant/bm25'); \
-print('Baked Worker models successfully')"; \
+print('Baked Worker models (Docling + tiktoken + BM25) successfully')"; \
     else \
-      mkdir -p /opt/models/hf /opt/models/fastembed /opt/models/docling; \
+      mkdir -p /opt/models/fastembed /opt/models/docling /opt/models/tiktoken; \
     fi
 
 # ------------------------------------------------------------------------------
@@ -61,13 +61,11 @@ COPY --chown=appuser:appuser rag/vector_store.py ./rag/vector_store.py
 COPY --chown=appuser:appuser rag/__init__.py ./rag/__init__.py
 COPY --chown=appuser:appuser storage ./storage
 
-ARG BAKE_MODELS=true
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    HF_HOME=/opt/models/hf \
-    HF_HUB_OFFLINE=${BAKE_MODELS} \
     FASTEMBED_CACHE_PATH=/opt/models/fastembed \
     DOCLING_ARTIFACTS_PATH=/opt/models/docling \
+    TIKTOKEN_CACHE_DIR=/opt/models/tiktoken \
     OMP_NUM_THREADS=4
 
 USER appuser

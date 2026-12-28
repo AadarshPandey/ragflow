@@ -29,10 +29,14 @@ output "sqs_dlq_url" {
 }
 
 output "bedrock_llm" {
-  description = "Serverless Amazon Bedrock LLM configuration used by the FastAPI service"
+  description = "Full-serverless Amazon Bedrock configuration used by API and Worker services"
   value = {
-    model_id = var.bedrock_model_id
-    region   = local.bedrock_region
+    model_id           = var.bedrock_model_id
+    helper_model_id    = var.bedrock_helper_model_id
+    reasoning_effort   = var.llm_reasoning_effort
+    embedding_model_id = var.bedrock_embedding_model_id
+    rerank_model_id    = var.bedrock_rerank_model_id
+    region             = local.bedrock_region
   }
 }
 

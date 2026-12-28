@@ -1,8 +1,7 @@
-.PHONY: help sync lint typecheck test test-cov eval eval-live migrate up down logs compose-validate tf-fmt tf-validate
+.PHONY: help sync lint typecheck test test-cov migrate up down logs compose-validate tf-fmt tf-validate
 
-COMPOSE      := docker compose -f infrastructure/docker-compose.yml
-TF_DIR       := infrastructure/terraform
-LIVE_DELAY_S ?= 0.75
+COMPOSE := docker compose -f infrastructure/docker-compose.yml
+TF_DIR  := infrastructure/terraform
 
 help:
 	@echo "RAG Platform Makefile Targets:"
@@ -11,8 +10,6 @@ help:
 	@echo "  make typecheck        - Run mypy static type checker"
 	@echo "  make test             - Run unit & API test suite"
 	@echo "  make test-cov         - Run test suite with >= 70% coverage enforcement"
-	@echo "  make eval             - Run fast offline synthetic retrieval smoke test (CI)"
-	@echo "  make eval-live        - Run live BGE-small + BM25 + Amazon Rerank 1.0 eval (override LIVE_DELAY_S=32 if rate-limited)"
 	@echo "  make migrate          - Run Alembic migrations to head"
 	@echo "  make up               - Build and start full local Docker Compose stack"
 	@echo "  make down             - Stop local Docker Compose stack"
@@ -29,21 +26,15 @@ lint:
 	uv run ruff format --check .
 
 typecheck:
-	uv run mypy backend database ingestion messaging rag storage eval scripts
+	uv run mypy backend database ingestion messaging rag storage scripts
 
 test:
 	RAG_ENV=test RAG_LOAD_MODELS_ON_STARTUP=false uv run pytest -v
 
 test-cov:
 	RAG_ENV=test RAG_LOAD_MODELS_ON_STARTUP=false uv run pytest \
-		--cov=backend/services --cov=rag --cov=eval --cov=messaging --cov=storage --cov=ingestion \
+		--cov=backend/services --cov=rag --cov=messaging --cov=storage --cov=ingestion \
 		--cov-report=term-missing --cov-fail-under=70
-
-eval:
-	uv run python -m eval.retrieval --mode offline
-
-eval-live:
-	uv run python -m eval.retrieval --mode live --live-delay-s $(LIVE_DELAY_S)
 
 migrate:
 	uv run alembic upgrade head

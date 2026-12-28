@@ -17,9 +17,7 @@ if not raw_url:
 # Convert SQLAlchemy driver prefix to plain libpq URL for advisory lock connection
 dsn = raw_url.replace("postgresql+psycopg://", "postgresql://", 1)
 LOCK_KEY = 918273645123
-max_wait_s = int(
-    os.environ.get("RAG_DB_WAIT_TIMEOUT_S") or os.environ.get("DB_WAIT_TIMEOUT_S") or "60"
-)
+max_wait_s = int(os.environ.get("RAG_DB_WAIT_TIMEOUT_S") or "60")
 retry_interval_s = 2.0
 deadline = time.monotonic() + max_wait_s
 

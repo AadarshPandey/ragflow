@@ -9,14 +9,12 @@ from typing import Any
 import pytest
 from docling_core.types.doc import DocItemLabel, DoclingDocument, ProvenanceItem
 from docling_core.types.doc.base import BoundingBox
-from sqlalchemy import text
 
 from backend.config import Settings
 from database.connection import DatabaseManager
 from database.models import (
     ChunkMethod,
     DocumentStatus,
-    JobStatus,
     JobTrigger,
     UserRole,
 )
@@ -26,12 +24,13 @@ from database.repositories import (
     KnowledgeBaseRepository,
     UserRepository,
 )
-from ingestion.chunker import DocumentChunker, _FallbackWhitespaceTokenizer
+from ingestion.chunker import DocumentChunker, _FallbackWhitespaceTokenizer, load_chunk_tokenizer
 from ingestion.document_parser import DoclingDocumentParser, strip_page_furniture
 from ingestion.exceptions import PermanentIngestionError
 from ingestion.worker import IngestionWorker
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import ReceivedSQSMessage
+from tests.unit.conftest import truncate_all_tables
 
 
 def _build_sample_docling_doc() -> DoclingDocument:
@@ -96,6 +95,59 @@ def test_chunker_general_and_templates_respect_max_tokens() -> None:
     assert len(one_chunks) >= 1
     assert all(c.token_count <= 120 for c in one_chunks)
 
+    # Default chunk tokenizer loads Docling's native OpenAITokenizer (tiktoken cl100k_base)
+    tiktoken_tok = load_chunk_tokenizer(max_tokens=1024)
+    assert tiktoken_tok.get_max_tokens() == 1024
+    assert tiktoken_tok.count_tokens("Amazon Titan Text Embeddings V2") >= 4
+
+
+def test_chunker_sentence_aware_overlap_abbreviations_and_no_tiny_orphan() -> None:
+    """Oversized prose splits on sentence boundaries without breaking names or leaving stubs."""
+    prose = (
+        "The Samudra Maritime Museum stood at the end of the harbour road in Puthenkara. "
+        "Mr. Thomas managed security while Dr. Anirban Sen conserved artefacts in the Map Room. "
+        "Mrs. Nair curated the gallery and K. Patel kept the logbook (e.g. accession dates). "
+        "1. First, Mr. Balan watched the tide clock behind the door. "
+        "2. Next, Dr. Sen checked the bronze star-reckoning disc in the fireproof cabinet. "
+        "By Tuesday noon, monsoon rain leaked straight through the ceiling above the cabinet. "
+        "At 10:52 the electricity failed across Puthenkara, returning three minutes later. "
+        "Dev Rao heard Dr. Sen humming a boat song in the Map Room after the lights returned. "
+        "At 11:05 Dr. Sen wrote his departure time in the register before the night train. "
+        "On Wednesday morning, Mr. Thomas printed the door log showing an entry at 11:10 PM. "
+        "Farida Ali had noted on the maintenance sheet that the door panel ran 12 minutes fast. "
+        "On Thursday, Mr. Thomas questioned Dev and then he questioned Mr. Balan carefully. "
+        "Mr. Balan mistakenly read the stopped tide clock at twenty to ten instead of 10:52. "
+        "On Friday, Meera Nair found the folded Heron note beneath the model dhow stand. "
+        "She took key seven from behind the tide clock and opened the chest in the Boat Store. "
+        "Inside lay the Varuna Disc wrapped dry in Dr. Sen's muffler among coils of coir rope. "
+        "On Saturday morning Dr. Sen returned key four from his coat pocket with apologies. "
+        "Farida laid the maintenance sheet before Mr. Thomas who worked out the subtraction. "
+        "For a long moment he said nothing. Then he asked whether anyone would like tea."
+    )
+    doc = DoclingDocument(name="varuna_prose")
+    doc.add_heading(text="Museum Records", level=1)
+    doc.add_text(label=DocItemLabel.PARAGRAPH, text=prose)
+
+    tok = _FallbackWhitespaceTokenizer(max_tokens=150)
+    chunker = DocumentChunker(max_tokens=150, tokenizer=tok)
+    chunks = chunker.chunk_document(doc, method=ChunkMethod.GENERAL, max_tokens=150)
+
+    assert len(chunks) >= 3
+    for c in chunks:
+        assert c.token_count <= 150
+        assert c.text.startswith("Museum Records\n")
+        assert not c.text.endswith(("Mr.", "Dr.", "Mrs.", "Ms.", "K.", "1.", "2."))
+
+    # Final chunk is rebalanced so no tiny 8-word orphan stub remains
+    assert chunks[-1].token_count >= 50
+    assert "whether anyone would like tea." in chunks[-1].text
+
+    # Adjacent chunks share complete-sentence overlap across boundaries
+    body_0 = chunks[0].text.removeprefix("Museum Records\n")
+    body_1 = chunks[1].text.removeprefix("Museum Records\n")
+    last_sentence_0 = body_0.rsplit(". ", maxsplit=1)[-1]
+    assert last_sentence_0 in body_1
+
 
 def test_docling_parser_converts_markdown_fixture_and_rejects_empty(tmp_path: Path) -> None:
     md_file = tmp_path / "handbook.md"
@@ -120,6 +172,48 @@ def test_docling_parser_converts_markdown_fixture_and_rejects_empty(tmp_path: Pa
     with pytest.raises(PermanentIngestionError) as exc_info:
         parser.parse_file(empty_file)
     assert exc_info.value.error_type == "EMPTY_FILE"
+
+
+def test_multi_format_fixtures_docx_pptx_md_and_negative_cases(tmp_path: Path) -> None:
+    fixtures_dir = Path("tests/fixtures")
+    parser = DoclingDocumentParser(enable_ocr=False, enable_table_structure=False)
+    chunker = DocumentChunker(
+        max_tokens=448,
+        tokenizer=_FallbackWhitespaceTokenizer(max_tokens=448),
+    )
+
+    # DOCX fixture
+    docx_parsed = parser.parse_file(fixtures_dir / "architecture.docx")
+    docx_chunks = chunker.chunk_document(docx_parsed.docling_doc, method=ChunkMethod.GENERAL)
+    assert len(docx_chunks) > 0
+    assert any("CloudWatch" in c.text for c in docx_chunks)
+
+    # PPTX fixture with presentation chunking template
+    pptx_parsed = parser.parse_file(fixtures_dir / "overview.pptx")
+    pptx_chunks = chunker.chunk_document(pptx_parsed.docling_doc, method=ChunkMethod.PRESENTATION)
+    assert len(pptx_chunks) >= 2
+    assert all(c.token_count <= 448 for c in pptx_chunks)
+
+    # Markdown FAQ with QA chunking template
+    faq_md = tmp_path / "faq.md"
+    faq_md.write_text(
+        "# Platform FAQ\n\n"
+        "Q: Which vector database is used?\n"
+        "A: Qdrant with named dense (512d cosine) and sparse (Modifier.IDF) vectors.\n\n"
+        "Q: How are documents processed asynchronously?\n"
+        "A: Via Amazon SQS FIFO and a Docling ingestion worker.\n",
+        encoding="utf-8",
+    )
+    md_parsed = parser.parse_file(faq_md)
+    qa_chunks = chunker.chunk_document(md_parsed.docling_doc, method=ChunkMethod.QA)
+    assert len(qa_chunks) >= 2
+
+    # Negative case: empty PDF rejected cleanly
+    empty_pdf = tmp_path / "empty.pdf"
+    empty_pdf.write_bytes(b"")
+    with pytest.raises(PermanentIngestionError) as empty_exc:
+        parser.parse_file(empty_pdf)
+    assert empty_exc.value.error_type == "EMPTY_FILE"
 
 
 class _InMemoryS3:
@@ -170,7 +264,8 @@ class _InMemoryIndexer:
 
 
 @pytest.mark.asyncio
-async def test_worker_processes_message_and_handles_poison_message() -> None:
+async def test_worker_handles_poison_message_and_skips_stale_attempt() -> None:
+    """Poison JSON moves to DLQ, and stale attempts (< latest_attempt) are skipped idempotently."""
     settings = Settings(env="test", load_models_on_startup=False)
     db = DatabaseManager(settings)
     if not await db.check_connection():
@@ -178,13 +273,7 @@ async def test_worker_processes_message_and_handles_poison_message() -> None:
         pytest.skip("PostgreSQL container not running")
 
     try:
-        async with db.engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE chat_messages, chat_sessions, ingestion_job_events, "
-                    "ingestion_jobs, documents, knowledge_bases, users CASCADE"
-                )
-            )
+        await truncate_all_tables(db)
 
         md_content = b"# Security Policy\n\nAll S3 buckets must enforce AES-256 encryption.\n"
         async with db.session_factory() as session:
@@ -215,8 +304,12 @@ async def test_worker_processes_message_and_handles_poison_message() -> None:
                 s3_original_key=s3_key,
                 status=DocumentStatus.QUEUED,
             )
-            job = await IngestionJobRepository(session).create(
+            job_v1 = await IngestionJobRepository(session).create(
                 document_id=doc.id, attempt=1, trigger=JobTrigger.UPLOAD
+            )
+            # A newer attempt (attempt=2) already supersedes attempt=1
+            await IngestionJobRepository(session).create(
+                document_id=doc.id, attempt=2, trigger=JobTrigger.REPARSE
             )
             await session.commit()
 
@@ -247,9 +340,9 @@ async def test_worker_processes_message_and_handles_poison_message() -> None:
         assert len(sqs.dlq_messages) == 1
         assert "rh-bad" in sqs.deleted
 
-        # 2. Valid message parsed, chunked, Docling JSON saved to S3, deleted from SQS
-        msg = IngestionRequested(
-            job_id=job.id,
+        # 2. Stale attempt=1 skipped cleanly without touching S3 or indexer
+        stale_msg = IngestionRequested(
+            job_id=job_v1.id,
             document_id=doc.id,
             knowledge_base_id=kb.id,
             attempt=1,
@@ -257,28 +350,16 @@ async def test_worker_processes_message_and_handles_poison_message() -> None:
             s3_key=s3_key,
             mime_type="text/markdown",
         )
-        raw = ReceivedSQSMessage(
-            message_id="ok-1",
-            receipt_handle="rh-ok",
-            body=msg.model_dump_json(),
-            receive_count=1,
-            request_id="req-999",
+        await worker.process_sqs_message(
+            ReceivedSQSMessage(
+                message_id="stale-1",
+                receipt_handle="rh-stale",
+                body=stale_msg.model_dump_json(),
+                receive_count=1,
+            )
         )
-        await worker.process_sqs_message(raw)
-        assert "rh-ok" in sqs.deleted
-        assert len(s3.json_uploads) == 1
-
-        async with db.session_factory() as session:
-            refreshed_doc = await DocumentRepository(session).get_by_id(doc.id)
-            refreshed_job = await IngestionJobRepository(session).get_by_id(job.id)
-            assert refreshed_doc is not None and refreshed_job is not None
-            assert refreshed_doc.status == DocumentStatus.INDEXED
-            assert refreshed_doc.chunk_count > 0
-            assert indexer.indexed_chunks == refreshed_doc.chunk_count
-            assert refreshed_doc.s3_processed_key is not None
-            assert refreshed_job.status == JobStatus.SUCCEEDED
-            assert "parse_ms" in refreshed_job.stage_timings
-            assert "chunk_ms" in refreshed_job.stage_timings
-            assert "index_ms" in refreshed_job.stage_timings
+        assert "rh-stale" in sqs.deleted
+        assert s3.json_uploads == {}
+        assert indexer.indexed_chunks == 0
     finally:
         await db.dispose()

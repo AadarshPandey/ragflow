@@ -27,7 +27,7 @@ METADATA_PAYLOAD_KEY = "metadata"
 
 @dataclass(slots=True)
 class RetrievedChunk:
-    """Typed boundary projection of a retrieved LangChain Document for API schemas & eval."""
+    """Typed boundary projection of a retrieved LangChain Document for API schemas."""
 
     chunk_id: str
     document_id: str
@@ -139,7 +139,7 @@ class RAGVectorStore:
             self.bind_embeddings(embeddings)
 
     def bind_embeddings(self, embeddings: HybridEmbeddings) -> None:
-        """Attach dense + sparse LangChain encoders and initialize QdrantVectorStore views."""
+        """Attach dense + sparse LangChain encoders and initialize the hybrid Qdrant store."""
         self._embeddings = embeddings
         self._hybrid_store = LangChainQdrantVectorStore(
             client=self._client,
@@ -155,18 +155,8 @@ class RAGVectorStore:
             validate_embeddings=False,
             validate_collection_config=False,
         )
-        self._dense_store = LangChainQdrantVectorStore(
-            client=self._client,
-            collection_name=self._collection,
-            embedding=embeddings.dense,
-            retrieval_mode=RetrievalMode.DENSE,
-            vector_name=DENSE_VECTOR_NAME,
-            content_payload_key=CONTENT_PAYLOAD_KEY,
-            metadata_payload_key=METADATA_PAYLOAD_KEY,
-            distance=models.Distance.COSINE,
-            validate_embeddings=False,
-            validate_collection_config=False,
-        )
+        # Constructed lazily on demand (only used by dense-only eval baseline)
+        self._dense_store = None
 
     @property
     def client(self) -> QdrantClient:
@@ -182,9 +172,22 @@ class RAGVectorStore:
 
     @property
     def dense_store(self) -> LangChainQdrantVectorStore:
-        if self._dense_store is None:
+        if self._embeddings is None:
             raise RuntimeError(
                 "Embeddings are not bound to RAGVectorStore. Call bind_embeddings() first."
+            )
+        if self._dense_store is None:
+            self._dense_store = LangChainQdrantVectorStore(
+                client=self._client,
+                collection_name=self._collection,
+                embedding=self._embeddings.dense,
+                retrieval_mode=RetrievalMode.DENSE,
+                vector_name=DENSE_VECTOR_NAME,
+                content_payload_key=CONTENT_PAYLOAD_KEY,
+                metadata_payload_key=METADATA_PAYLOAD_KEY,
+                distance=models.Distance.COSINE,
+                validate_embeddings=False,
+                validate_collection_config=False,
             )
         return self._dense_store
 
@@ -229,6 +232,7 @@ class RAGVectorStore:
                     (f"{METADATA_PAYLOAD_KEY}.knowledge_base_id", models.PayloadSchemaType.KEYWORD),
                     (f"{METADATA_PAYLOAD_KEY}.document_id", models.PayloadSchemaType.KEYWORD),
                     (f"{METADATA_PAYLOAD_KEY}.is_enabled", models.PayloadSchemaType.BOOL),
+                    (f"{METADATA_PAYLOAD_KEY}.chunk_index", models.PayloadSchemaType.INTEGER),
                 ]
                 for field_name, schema_type in index_specs:
                     with contextlib.suppress(Exception):
@@ -403,7 +407,7 @@ class RAGVectorStore:
         *,
         query: str,
         kb_ids: list[uuid.UUID],
-        top_k: int = 5,
+        top_k: int = 10,
         score_threshold: float | None = None,
         metadata_filter: dict[str, Any] | None = None,
     ) -> list[Document]:
@@ -438,6 +442,83 @@ class RAGVectorStore:
             filter=kb_filter,
         )
         return _normalize_search_docs(results)
+
+    async def fetch_neighbor_chunks(
+        self,
+        *,
+        kb_ids: list[uuid.UUID],
+        doc_chunk_pairs: list[tuple[str, int]],
+        window: int = 1,
+        metadata_filter: dict[str, Any] | None = None,
+    ) -> list[Document]:
+        """Fetch immediate chunk_index +/- window neighbors for surviving chunks in Qdrant."""
+        if not kb_ids or not doc_chunk_pairs or window <= 0:
+            return []
+
+        existing: set[tuple[str, int]] = set(doc_chunk_pairs)
+        needed_by_doc: dict[str, set[int]] = {}
+        for doc_id, chunk_idx in doc_chunk_pairs:
+            if not doc_id:
+                continue
+            for delta in range(-window, window + 1):
+                if delta == 0:
+                    continue
+                target_idx = chunk_idx + delta
+                if target_idx < 0 or (doc_id, target_idx) in existing:
+                    continue
+                needed_by_doc.setdefault(doc_id, set()).add(target_idx)
+
+        if not needed_by_doc:
+            return []
+
+        def _fetch() -> list[Document]:
+            base_filter = _build_kb_filter(kb_ids, metadata_filter)
+            must_conditions: list[models.Condition] = (
+                list(base_filter.must) if isinstance(base_filter.must, list) else []
+            )
+            doc_filters: list[models.Condition] = []
+            expected_count = 0
+            for doc_id, indices in needed_by_doc.items():
+                sorted_indices = sorted(indices)
+                expected_count += len(sorted_indices)
+                doc_filters.append(
+                    models.Filter(
+                        must=[
+                            models.FieldCondition(
+                                key=f"{METADATA_PAYLOAD_KEY}.document_id",
+                                match=models.MatchValue(value=doc_id),
+                            ),
+                            models.FieldCondition(
+                                key=f"{METADATA_PAYLOAD_KEY}.chunk_index",
+                                match=models.MatchAny(any=sorted_indices),
+                            ),
+                        ]
+                    )
+                )
+
+            must_conditions.append(models.Filter(should=doc_filters))
+            combined_filter = models.Filter(must=must_conditions)
+            records, _ = self._client.scroll(
+                collection_name=self._collection,
+                scroll_filter=combined_filter,
+                limit=max(expected_count + 16, 32),
+                with_payload=True,
+                with_vectors=False,
+            )
+
+            neighbors: list[Document] = []
+            for pt in records:
+                payload = pt.payload or {}
+                nested = payload.get(METADATA_PAYLOAD_KEY)
+                meta = dict(nested) if isinstance(nested, dict) else {}
+                meta["chunk_id"] = str(pt.id)
+                meta["is_neighbor"] = True
+                content = str(payload.get(CONTENT_PAYLOAD_KEY, ""))
+                if content.strip():
+                    neighbors.append(Document(page_content=content, metadata=meta))
+            return neighbors
+
+        return await asyncio.to_thread(_fetch)
 
     async def check_ready(self) -> bool:
         """Verify Qdrant reachability."""

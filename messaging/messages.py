@@ -27,8 +27,8 @@ class IngestionRequested(BaseModel):
     s3_key: str
     mime_type: str | None = None
     chunk_method: ChunkMethod = ChunkMethod.GENERAL
-    chunk_max_tokens: int = Field(default=448, ge=64, le=512)
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    chunk_max_tokens: int = Field(default=448, ge=64, le=1024)
+    embedding_model: str = "amazon.titan-embed-text-v2:0"
     requested_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @classmethod

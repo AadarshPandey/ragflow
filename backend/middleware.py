@@ -22,13 +22,16 @@ from backend.logging import request_id_ctx
 logger = logging.getLogger(__name__)
 
 _MAX_AUTH_BODY_INSPECT_BYTES = 4096
+_MAX_BUCKETS_BEFORE_PRUNE = 1024
 
 
 def _resolve_client_ip(request: Request) -> str:
-    """Extract originating client IP from AWS ALB X-Forwarded-For or direct peer."""
+    """Extract originating client IP appended by AWS ALB (rightmost X-Forwarded-For entry)."""
     xff = request.headers.get("X-Forwarded-For")
     if xff:
-        return xff.split(",")[0].strip()
+        parts = [part.strip() for part in xff.split(",") if part.strip()]
+        if parts:
+            return parts[-1]
     if request.client is not None:
         return request.client.host
     return "unknown"
@@ -155,6 +158,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return email.strip().lower()
         return None
 
+    def _prune_stale_buckets(self, window_start: float) -> None:
+        """Evict empty/expired rate-limit keys to bound in-memory state."""
+        stale_keys = [
+            key for key, bucket in self._buckets.items() if not bucket or bucket[-1] < window_start
+        ]
+        for key in stale_keys:
+            self._buckets.pop(key, None)
+
     def _check_buckets(
         self,
         checks: list[tuple[tuple[str, str], int]],
@@ -162,6 +173,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     ) -> int | None:
         """Validate all (bucket_key, limit) pairs; return retry_after_s if any limit is hit."""
         window_start = now - 60.0
+        if len(self._buckets) > _MAX_BUCKETS_BEFORE_PRUNE:
+            self._prune_stale_buckets(window_start)
         for bucket_key, limit in checks:
             bucket = self._buckets[bucket_key]
             while bucket and bucket[0] < window_start:

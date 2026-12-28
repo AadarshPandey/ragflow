@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 import jwt
 from fastapi import status
 from pwdlib import PasswordHash
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import Settings
@@ -109,13 +110,21 @@ class AuthService:
                 status_code=status.HTTP_409_CONFLICT,
             )
 
-        user = await self._users.create(
-            email=normalized,
-            password_hash=hash_password(password),
-            full_name=full_name,
-            role=UserRole.USER,
-        )
-        await self._session.commit()
+        try:
+            user = await self._users.create(
+                email=normalized,
+                password_hash=hash_password(password),
+                full_name=full_name,
+                role=UserRole.USER,
+            )
+            await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise AppError(
+                code="EMAIL_ALREADY_EXISTS",
+                message="An account with this email already exists.",
+                status_code=status.HTTP_409_CONFLICT,
+            ) from exc
         return user
 
     async def login(self, email: str, password: str) -> tuple[str, int, User]:

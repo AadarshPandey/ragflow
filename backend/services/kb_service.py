@@ -7,6 +7,7 @@ import uuid
 from typing import Any
 
 from fastapi import status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import Settings
@@ -41,18 +42,26 @@ class KnowledgeBaseService:
                 message=f"Knowledge base '{payload.name}' already exists.",
                 status_code=status.HTTP_409_CONFLICT,
             )
-        kb = await self._repo.create(
-            owner_id=user.id,
-            name=payload.name,
-            description=payload.description,
-            embedding_model=self._settings.embedding_model,
-            chunk_method=payload.chunk_method,
-            chunk_max_tokens=payload.chunk_max_tokens,
-            retrieval_candidates=payload.retrieval_candidates,
-            retrieval_top_k=payload.retrieval_top_k,
-            score_threshold=payload.score_threshold,
-        )
-        await self._session.commit()
+        try:
+            kb = await self._repo.create(
+                owner_id=user.id,
+                name=payload.name,
+                description=payload.description,
+                embedding_model=self._settings.embedding_model,
+                chunk_method=payload.chunk_method,
+                chunk_max_tokens=payload.chunk_max_tokens,
+                retrieval_candidates=payload.retrieval_candidates,
+                retrieval_top_k=payload.retrieval_top_k,
+                score_threshold=payload.score_threshold,
+            )
+            await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise AppError(
+                code="KB_NAME_CONFLICT",
+                message=f"Knowledge base '{payload.name}' already exists.",
+                status_code=status.HTTP_409_CONFLICT,
+            ) from exc
         return kb
 
     async def list_for_user(
@@ -114,7 +123,17 @@ class KnowledgeBaseService:
         if payload.score_threshold is not None:
             kb.score_threshold = payload.score_threshold
 
-        await self._session.commit()
+        # Capture name before commit/rollback (rollback expires ORM attributes)
+        target_name = kb.name
+        try:
+            await self._session.commit()
+        except IntegrityError as exc:
+            await self._session.rollback()
+            raise AppError(
+                code="KB_NAME_CONFLICT",
+                message=f"Knowledge base '{target_name}' already exists.",
+                status_code=status.HTTP_409_CONFLICT,
+            ) from exc
         await self._session.refresh(kb)
         return kb
 
@@ -125,13 +144,23 @@ class KnowledgeBaseService:
             try:
                 await self._vector_store.delete_by_kb(kb.id)
             except Exception as exc:
-                logger.warning("Failed deleting Qdrant points for KB %s: %s", kb.id, exc)
+                logger.error("Failed deleting Qdrant points for KB %s: %s", kb.id, exc)
+                raise AppError(
+                    code="VECTOR_STORE_DELETE_FAILED",
+                    message="Failed to remove knowledge base vectors; please retry deletion.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                ) from exc
 
         if self._s3 is not None:
             try:
                 await self._s3.delete_prefix(S3StorageClient.build_kb_prefix(kb.id))
             except Exception as exc:
-                logger.warning("Failed deleting S3 prefix for KB %s: %s", kb.id, exc)
+                logger.error("Failed deleting S3 prefix for KB %s: %s", kb.id, exc)
+                raise AppError(
+                    code="STORAGE_DELETE_FAILED",
+                    message="Failed to remove knowledge base files from S3; please retry deletion.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                ) from exc
 
         await self._repo.delete(kb)
         await self._session.commit()

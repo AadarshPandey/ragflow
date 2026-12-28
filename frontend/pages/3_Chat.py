@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import html
-import re
+import threading
+from dataclasses import dataclass, field
 from typing import Any
 
 import streamlit as st
 
 from frontend.api_client import APIClient, APIError
 from frontend.auth import require_auth
+from frontend.formatting import format_superscript_citations as _format_superscript_citations
 
 st.set_page_config(page_title="Chat & Retrieval Test | RAG Platform", layout="wide")
 
 _CHAT_STAGES: tuple[tuple[str, str], ...] = (
-    ("query_rewrite", "Analyze Query"),
+    ("query_planner", "Plan Query"),
     ("retrieval", "Hybrid Search"),
+    ("evidence_check", "Check Evidence"),
     ("rerank", "Bedrock Rerank"),
+    ("calculation_check", "Verify Math"),
     ("generation", "Generate Answer"),
 )
 
@@ -122,7 +126,7 @@ _CHAT_PROGRESS_CSS = """
 """
 
 
-def _render_thinking_html(message: str, active_stage: str = "query_rewrite") -> str:
+def _render_thinking_html(message: str, active_stage: str = "query_planner") -> str:
     safe_msg = html.escape(message)
     stage_keys = [k for k, _ in _CHAT_STAGES]
     curr_idx = stage_keys.index(active_stage) if active_stage in stage_keys else 0
@@ -147,8 +151,79 @@ def _render_thinking_html(message: str, active_stage: str = "query_rewrite") -> 
     )
 
 
-def _format_superscript_citations(text: str) -> str:
-    return re.sub(r"\[(\d+)\]", r"<sup>[\1]</sup>", text)
+@dataclass
+class _InFlightTurn:
+    """Thread-safe buffer holding one chat session's active request across Streamlit reruns."""
+
+    question: str
+    use_stream: bool
+    status: str = "Processing question (planning, retrieving, and reranking context)..."
+    stage: str = "query_planner"
+    tokens: str = ""
+    error: str | None = None
+    done: bool = False
+    cancelled: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "question": self.question,
+                "use_stream": self.use_stream,
+                "status": self.status,
+                "stage": self.stage,
+                "tokens": self.tokens,
+                "error": self.error,
+                "done": self.done,
+                "cancelled": self.cancelled,
+            }
+
+
+def _get_inflight_map() -> dict[str, _InFlightTurn]:
+    if "_inflight_chats" not in st.session_state:
+        st.session_state["_inflight_chats"] = {}
+    inflight: dict[str, _InFlightTurn] = st.session_state["_inflight_chats"]
+    return inflight
+
+
+def _run_turn_worker(
+    *,
+    base_url: str,
+    token: str | None,
+    timeout: float,
+    session_id: str,
+    question: str,
+    use_stream: bool,
+    turn: _InFlightTurn,
+) -> None:
+    """Execute sync or SSE chat turn on a background thread so switching chats won't cancel it."""
+    worker_client = APIClient(base_url=base_url, token=token, timeout=timeout)
+    try:
+        if use_stream:
+            for ev_name, payload in worker_client.stream_chat_message(session_id, question):
+                with turn.lock:
+                    if turn.cancelled:
+                        return
+                    if ev_name == "status" and not turn.tokens:
+                        turn.status = str(payload.get("message") or "Processing...")
+                        turn.stage = str(payload.get("stage") or "retrieval")
+                    elif ev_name == "token":
+                        turn.tokens += str(payload.get("token", ""))
+                    elif ev_name == "error":
+                        turn.error = str(payload.get("message", "Streaming error"))
+        else:
+            worker_client.send_chat_message(session_id, question)
+    except APIError as exc:
+        with turn.lock:
+            if not turn.cancelled:
+                turn.error = f"{exc.code}: {exc.message}"
+    except Exception as exc:  # pragma: no cover - defensive guard for background thread
+        with turn.lock:
+            if not turn.cancelled:
+                turn.error = f"Request failed: {exc}"
+    finally:
+        with turn.lock:
+            turn.done = True
 
 
 def _render_citations(api: APIClient, citations: list[dict[str, Any]], key_prefix: str) -> None:
@@ -159,9 +234,13 @@ def _render_citations(api: APIClient, citations: list[dict[str, Any]], key_prefi
     st.caption(f"**{label}:**")
     for cit in citations:
         pages = ", ".join(str(p) for p in cit.get("pages", [])) or "1"
-        title = (
-            f"[{cit['n']}] {cit['document_name']} (p. {pages}) - score: {cit.get('score', 0.0):.3f}"
-        )
+        if cit.get("is_neighbor"):
+            title = f"[{cit['n']}] {cit['document_name']} (p. {pages}) (context neighbor)"
+        else:
+            title = (
+                f"[{cit['n']}] {cit['document_name']} (p. {pages}) "
+                f"- score: {cit.get('score', 0.0):.3f}"
+            )
         with st.expander(title):
             if cit.get("headings"):
                 st.caption("Section: " + " > ".join(cit["headings"]))
@@ -191,6 +270,26 @@ tab_chat, tab_retrieval = st.tabs(["Grounded RAG Chat", "Hybrid Retrieval Test"]
 # Tab 1: Grounded Multi-KB Chat with SSE Streaming
 # ==============================================================================
 with tab_chat:
+    inflight = _get_inflight_map()
+    sessions = client.list_chat_sessions().get("items", [])
+    session_ids = {s["id"] for s in sessions}
+    active_id = st.session_state.get("active_session_id")
+    if (not active_id or active_id not in session_ids) and sessions:
+        active_id = sessions[0]["id"]
+        st.session_state["active_session_id"] = active_id
+    elif active_id and active_id not in session_ids:
+        active_id = None
+        st.session_state.pop("active_session_id", None)
+
+    # Drop completed error-free turns for background chats so indicators clear cleanly.
+    for sid in list(inflight.keys()):
+        if sid == active_id:
+            continue
+        snap = inflight[sid].snapshot()
+        if snap["done"] and not snap["error"]:
+            inflight.pop(sid, None)
+
+    any_running = any(not t.snapshot()["done"] for t in inflight.values())
     col_left, col_right = st.columns([1.2, 3.2])
 
     with col_left:
@@ -202,7 +301,7 @@ with tab_chat:
                 default=[next(iter(kb_by_name.keys()))],
             )
             title = st.text_input("Session Title (optional)")
-            if st.form_submit_button("New Chat Session", type="primary", use_container_width=True):
+            if st.form_submit_button("New Chat Session", use_container_width=True):
                 if not chosen_names:
                     st.error("Select at least one Knowledge Base.")
                 else:
@@ -214,125 +313,143 @@ with tab_chat:
                     except APIError as exc:
                         st.error(exc.message)
 
-        sessions = client.list_chat_sessions().get("items", [])
-        for sess in sessions:
-            s_cols = st.columns([4, 1])
-            is_active = st.session_state.get("active_session_id") == sess["id"]
-            if s_cols[0].button(
-                f"{'> ' if is_active else ''}{sess['title']}",
-                key=f"sel_sess_{sess['id']}",
-                use_container_width=True,
-            ):
-                st.session_state["active_session_id"] = sess["id"]
-                st.rerun()
-            if s_cols[1].button("X", key=f"del_sess_{sess['id']}"):
-                client.delete_chat_session(sess["id"])
-                if is_active:
-                    st.session_state.pop("active_session_id", None)
-                st.rerun()
+        @st.fragment(run_every="1s" if any_running else None)
+        def _render_session_list() -> None:
+            for sid in list(inflight.keys()):
+                if sid != active_id:
+                    s_snap = inflight[sid].snapshot()
+                    if s_snap["done"] and not s_snap["error"]:
+                        inflight.pop(sid, None)
+
+            for sess in sessions:
+                s_cols = st.columns([4, 1])
+                sess_id = sess["id"]
+                is_active = active_id == sess_id
+                turn_obj = inflight.get(sess_id)
+                is_busy = turn_obj is not None and not turn_obj.snapshot()["done"]
+                label = f"{sess['title']} ..." if is_busy else sess["title"]
+                if s_cols[0].button(
+                    label,
+                    key=f"sel_sess_{sess_id}",
+                    type="primary" if is_active else "secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state["active_session_id"] = sess_id
+                    st.rerun(scope="app")
+                if s_cols[1].button("X", key=f"del_sess_{sess_id}"):
+                    pending = inflight.pop(sess_id, None)
+                    if pending is not None:
+                        with pending.lock:
+                            pending.cancelled = True
+                    client.delete_chat_session(sess_id)
+                    if is_active:
+                        st.session_state.pop("active_session_id", None)
+                    st.rerun(scope="app")
+
+        _render_session_list()
 
     with col_right:
-        active_id = st.session_state.get("active_session_id")
-        if not active_id and sessions:
-            active_id = sessions[0]["id"]
-            st.session_state["active_session_id"] = active_id
-
         if not active_id:
             st.info("Create a chat session on the left to start asking questions.")
         else:
+            current_session_id: str = active_id
             use_stream = st.toggle("Stream tokens (SSE)", value=True)
-            messages = client.list_chat_messages(active_id)
-            for msg in messages:
-                with st.chat_message(msg["role"]):
-                    if msg["role"] == "assistant":
-                        st.markdown(
-                            _format_superscript_citations(msg["content"]), unsafe_allow_html=True
-                        )
-                        if msg.get("rewritten_query"):
-                            st.caption(f"Rewritten query: `{msg['rewritten_query']}`")
-                        _render_citations(client, msg.get("citations") or [], key_prefix=msg["id"])
-                        fb1, fb2, fb3 = st.columns([0.6, 0.6, 4.8])
-                        if fb1.button("+1", key=f"up_{msg['id']}"):
-                            client.submit_feedback(msg["id"], 1)
-                            st.toast("Thanks for your feedback!")
-                        if fb2.button("-1", key=f"dn_{msg['id']}"):
-                            client.submit_feedback(msg["id"], -1)
-                            st.toast("Feedback recorded.")
-                        if msg.get("latency_ms"):
-                            fb3.caption(f"Latency: {msg['latency_ms']} ms")
-                    else:
-                        st.write(msg["content"])
+            active_turn = inflight.get(current_session_id)
+            active_running = active_turn is not None and not active_turn.snapshot()["done"]
 
-            question = st.chat_input("Ask a question about your uploaded documents...")
-            if question:
-                with st.chat_message("user"):
-                    st.write(question)
-                with st.chat_message("assistant"):
-                    placeholder = st.empty()
-                    placeholder.markdown(
-                        _render_thinking_html(
-                            "Processing question (retrieving and reranking context)...",
-                            active_stage="query_rewrite",
-                        ),
-                        unsafe_allow_html=True,
-                    )
-                    try:
-                        if use_stream:
-                            acc = ""
-                            final_payload: dict[str, Any] | None = None
-                            stream_error: str | None = None
-                            for ev_name, payload in client.stream_chat_message(active_id, question):
-                                if ev_name == "status":
-                                    if not acc:
-                                        placeholder.markdown(
-                                            _render_thinking_html(
-                                                str(payload.get("message") or "Processing..."),
-                                                active_stage=str(
-                                                    payload.get("stage") or "retrieval"
-                                                ),
-                                            ),
-                                            unsafe_allow_html=True,
-                                        )
-                                elif ev_name == "token":
-                                    acc += payload.get("token", "")
-                                    placeholder.markdown(acc + " |")
-                                elif ev_name == "citations":
-                                    final_payload = payload
-                                elif ev_name == "error":
-                                    stream_error = str(payload.get("message", "Streaming error"))
-                                    placeholder.empty()
-                                    st.error(stream_error)
-                            if final_payload and not stream_error:
-                                placeholder.markdown(
-                                    _format_superscript_citations(final_payload["answer"]),
-                                    unsafe_allow_html=True,
-                                )
-                                _render_citations(
-                                    client,
-                                    final_payload.get("citations") or [],
-                                    key_prefix=final_payload["message_id"],
-                                )
-                        else:
-                            turn = client.send_chat_message(active_id, question)
-                            placeholder.markdown(
-                                _format_superscript_citations(turn["answer"]),
+            @st.fragment(run_every="0.5s" if active_running else None)
+            def _render_conversation() -> None:
+                messages = client.list_chat_messages(current_session_id)
+                for msg in messages:
+                    with st.chat_message(msg["role"]):
+                        if msg["role"] == "assistant":
+                            st.markdown(
+                                _format_superscript_citations(msg["content"]),
                                 unsafe_allow_html=True,
                             )
+                            if msg.get("rewritten_query"):
+                                st.caption(f"Rewritten query: `{msg['rewritten_query']}`")
                             _render_citations(
                                 client,
-                                turn.get("citations") or [],
-                                key_prefix=turn["message_id"],
+                                msg.get("citations") or [],
+                                key_prefix=msg["id"],
                             )
-                        st.rerun()
-                    except APIError as exc:
-                        placeholder.empty()
-                        st.error(f"{exc.code}: {exc.message}")
+                            fb1, fb2, fb3 = st.columns([0.6, 0.6, 4.8])
+                            if fb1.button("+1", key=f"up_{msg['id']}"):
+                                client.submit_feedback(msg["id"], 1)
+                                st.toast("Thanks for your feedback!")
+                            if fb2.button("-1", key=f"dn_{msg['id']}"):
+                                client.submit_feedback(msg["id"], -1)
+                                st.toast("Feedback recorded.")
+                            if msg.get("latency_ms"):
+                                fb3.caption(f"Latency: {msg['latency_ms']} ms")
+                        else:
+                            st.write(msg["content"])
+
+                cur_turn = inflight.get(current_session_id)
+                if cur_turn is None:
+                    return
+                snap = cur_turn.snapshot()
+                if snap["done"] and not snap["error"]:
+                    inflight.pop(current_session_id, None)
+                    st.rerun(scope="app")
+                    return
+
+                already_saved_user = bool(
+                    messages
+                    and messages[-1]["role"] == "user"
+                    and messages[-1]["content"] == snap["question"]
+                )
+                if not already_saved_user:
+                    with st.chat_message("user"):
+                        st.write(snap["question"])
+
+                with st.chat_message("assistant"):
+                    if snap["error"]:
+                        st.error(snap["error"])
+                        if st.button("Dismiss", key=f"dismiss_err_{current_session_id}"):
+                            inflight.pop(current_session_id, None)
+                            st.rerun(scope="app")
+                    elif snap["tokens"]:
+                        st.markdown(snap["tokens"] + " |")
+                    else:
+                        st.markdown(
+                            _render_thinking_html(snap["status"], active_stage=snap["stage"]),
+                            unsafe_allow_html=True,
+                        )
+
+            _render_conversation()
+
+            question = st.chat_input(
+                "Waiting for the current answer to finish..."
+                if active_running
+                else "Ask a question about your uploaded documents...",
+                disabled=active_running,
+            )
+            if question and not active_running:
+                turn = _InFlightTurn(question=question, use_stream=use_stream)
+                inflight[current_session_id] = turn
+                worker = threading.Thread(
+                    target=_run_turn_worker,
+                    kwargs={
+                        "base_url": client.base_url,
+                        "token": client.token,
+                        "timeout": client.timeout,
+                        "session_id": current_session_id,
+                        "question": question,
+                        "use_stream": use_stream,
+                        "turn": turn,
+                    },
+                    daemon=True,
+                )
+                worker.start()
+                st.rerun()
 
 # ==============================================================================
 # Tab 2: Hybrid Retrieval + Amazon Rerank 1.0 Testing
 # ==============================================================================
 with tab_retrieval:
-    st.subheader("Debug Hybrid Recall (Dense BGE + BM25 RRF + Amazon Rerank 1.0)")
+    st.subheader("Debug Hybrid Recall (Titan Embed V2 + BM25 RRF + Amazon Rerank 1.0)")
     rt_kb_name = st.selectbox("Target Knowledge Base", list(kb_by_name.keys()), key="rt_kb")
     rt_kb = kb_by_name[rt_kb_name]
 
@@ -373,11 +490,14 @@ with tab_retrieval:
                 },
             )
             rt_status.empty()
-            m1, m2, m3, m4 = st.columns(4)
+            m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric("Mode", res["mode"])
             m2.metric("RRF Candidates", res["candidates_considered"])
-            m3.metric("Retrieval Latency", f"{res['retrieval_ms']} ms")
-            m4.metric("Rerank Latency", f"{res['rerank_ms']} ms")
+            m3.metric(
+                "Effective Threshold", f"{res.get('effective_score_threshold', threshold):.3f}"
+            )
+            m4.metric("Retrieval Latency", f"{res['retrieval_ms']} ms")
+            m5.metric("Rerank Latency", f"{res['rerank_ms']} ms")
 
             if not res["chunks"]:
                 st.warning("No chunks exceeded the reranker score threshold.")

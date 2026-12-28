@@ -17,15 +17,22 @@ from backend.config import Settings
 from backend.errors import AppError
 from database.models import ChatMessage, ChatSession, KnowledgeBase, MessageRole, User, UserRole
 from database.repositories import ChatRepository, KnowledgeBaseRepository
+from rag.prompts import estimate_tokens
 from rag.workflows.graph import RAGWorkflow
 from rag.workflows.state import RAGState
 
 logger = logging.getLogger(__name__)
 
-# Amazon Nova Micro (us-west-2): $0.035 / 1M input tokens, $0.14 / 1M output tokens
-# Amazon Rerank 1.0 (us-west-2): $1.00 / 1,000 queries (up to 100 chunks = 1 query)
+# Amazon Bedrock us-west-2 on-demand rates (USD):
+# - Nova 2 Lite: $0.30 / 1M input tokens, $2.50 / 1M output tokens (includes reasoning tokens)
+# - Nova Micro (helper): $0.035 / 1M input tokens, $0.14 / 1M output tokens
+# - Titan Text Embeddings V2: $0.02 / 1M input tokens
+# - Amazon Rerank 1.0: $1.00 / 1,000 queries (up to 100 chunks = 1 query)
+_NOVA_2_LITE_INPUT_USD_PER_TOKEN = 0.30 / 1_000_000
+_NOVA_2_LITE_OUTPUT_USD_PER_TOKEN = 2.50 / 1_000_000
 _NOVA_MICRO_INPUT_USD_PER_TOKEN = 0.035 / 1_000_000
 _NOVA_MICRO_OUTPUT_USD_PER_TOKEN = 0.14 / 1_000_000
+_TITAN_EMBED_V2_USD_PER_TOKEN = 0.02 / 1_000_000
 _BEDROCK_RERANK_USD_PER_QUERY = 1.00 / 1_000
 
 
@@ -34,12 +41,31 @@ def estimate_query_cost_usd(
     prompt_tokens: int | None,
     completion_tokens: int | None,
     rerank_called: bool,
+    rerank_query_count: int = 1,
+    helper_prompt_tokens: int = 0,
+    helper_completion_tokens: int = 0,
+    embedding_tokens: int = 0,
+    answer_model_id: str = "global.amazon.nova-2-lite-v1:0",
 ) -> float:
-    """Estimate per-query AWS Bedrock USD cost from token counts and rerank invocation."""
-    in_cost = max(0, prompt_tokens or 0) * _NOVA_MICRO_INPUT_USD_PER_TOKEN
-    out_cost = max(0, completion_tokens or 0) * _NOVA_MICRO_OUTPUT_USD_PER_TOKEN
-    rerank_cost = _BEDROCK_RERANK_USD_PER_QUERY if rerank_called else 0.0
-    return round(in_cost + out_cost + rerank_cost, 6)
+    """Estimate per-query AWS Bedrock USD cost across answer LLM, helper LLM, embed, and rerank."""
+    if "nova-micro" in answer_model_id:
+        ans_in_rate = _NOVA_MICRO_INPUT_USD_PER_TOKEN
+        ans_out_rate = _NOVA_MICRO_OUTPUT_USD_PER_TOKEN
+    else:
+        ans_in_rate = _NOVA_2_LITE_INPUT_USD_PER_TOKEN
+        ans_out_rate = _NOVA_2_LITE_OUTPUT_USD_PER_TOKEN
+
+    ans_cost = (
+        max(0, prompt_tokens or 0) * ans_in_rate + max(0, completion_tokens or 0) * ans_out_rate
+    )
+    helper_cost = (
+        max(0, helper_prompt_tokens) * _NOVA_MICRO_INPUT_USD_PER_TOKEN
+        + max(0, helper_completion_tokens) * _NOVA_MICRO_OUTPUT_USD_PER_TOKEN
+    )
+    embed_cost = max(0, embedding_tokens) * _TITAN_EMBED_V2_USD_PER_TOKEN
+    rerank_units = max(0, rerank_query_count) if rerank_called else 0
+    rerank_cost = _BEDROCK_RERANK_USD_PER_QUERY * rerank_units
+    return round(ans_cost + helper_cost + embed_cost + rerank_cost, 6)
 
 
 class ChatService:
@@ -204,21 +230,44 @@ class ChatService:
         chat_session.updated_at = datetime.now(UTC)
         await self._session.commit()
         node_timings = final_state.get("node_timings") or {}
+        embed_tokens = sum(
+            estimate_tokens(q) for q in (final_state.get("searched_queries") or [question])
+        )
+        rerank_called = bool(final_state.get("rerank_called", "rerank" in node_timings))
+        rerank_query_count = int(final_state.get("rerank_query_count", 1 if rerank_called else 0))
         estimated_cost_usd = estimate_query_cost_usd(
             prompt_tokens=assistant_msg.prompt_tokens,
             completion_tokens=assistant_msg.completion_tokens,
-            rerank_called="rerank" in node_timings,
+            rerank_called=rerank_called,
+            rerank_query_count=rerank_query_count,
+            helper_prompt_tokens=int(final_state.get("helper_prompt_tokens") or 0),
+            helper_completion_tokens=int(final_state.get("helper_completion_tokens") or 0),
+            embedding_tokens=embed_tokens,
+            answer_model_id=self._settings.bedrock_model_id,
         )
         logger.info(
             "RAG chat turn completed",
             extra={
                 "session_id": str(chat_session.id),
                 "stream": False,
+                "intent": final_state.get("intent", "direct"),
+                "hops": final_state.get("hop_count", 1),
+                "effective_score_threshold": final_state.get(
+                    "effective_score_threshold", state.get("score_threshold")
+                ),
+                "effective_top_k": final_state.get("effective_top_k", state.get("top_k")),
+                "rerank_query_count": rerank_query_count,
+                "planner_guard_fired": bool(final_state.get("planner_guard_fired", False)),
+                "calculation_check_ran": bool(final_state.get("calculation_check_ran", False)),
+                "clock_hint_count": int(final_state.get("clock_hint_count", 0)),
+                "clock_corrections": int(final_state.get("clock_corrections", 0)),
                 "latency_ms": latency_ms,
                 "chunks_used": len(retrieved_ids),
                 "citations_count": len(assistant_msg.citations or []),
                 "prompt_tokens": assistant_msg.prompt_tokens,
                 "completion_tokens": assistant_msg.completion_tokens,
+                "helper_prompt_tokens": final_state.get("helper_prompt_tokens", 0),
+                "helper_completion_tokens": final_state.get("helper_completion_tokens", 0),
                 "estimated_cost_usd": estimated_cost_usd,
                 "node_timings_ms": node_timings,
             },
@@ -264,21 +313,46 @@ class ChatService:
                 chat_session.updated_at = datetime.now(UTC)
                 await self._session.commit()
                 node_timings = payload.get("node_timings") or {}
+                embed_tokens = sum(
+                    estimate_tokens(q) for q in (payload.get("searched_queries") or [question])
+                )
+                rerank_called = bool(payload.get("rerank_called", "rerank" in node_timings))
+                rerank_query_count = int(
+                    payload.get("rerank_query_count", 1 if rerank_called else 0)
+                )
                 estimated_cost_usd = estimate_query_cost_usd(
                     prompt_tokens=assistant_msg.prompt_tokens,
                     completion_tokens=assistant_msg.completion_tokens,
-                    rerank_called="rerank" in node_timings,
+                    rerank_called=rerank_called,
+                    rerank_query_count=rerank_query_count,
+                    helper_prompt_tokens=int(payload.get("helper_prompt_tokens") or 0),
+                    helper_completion_tokens=int(payload.get("helper_completion_tokens") or 0),
+                    embedding_tokens=embed_tokens,
+                    answer_model_id=self._settings.bedrock_model_id,
                 )
                 logger.info(
                     "RAG chat turn completed",
                     extra={
                         "session_id": str(chat_session.id),
                         "stream": True,
+                        "intent": payload.get("intent", "direct"),
+                        "hops": payload.get("hop_count", 1),
+                        "effective_score_threshold": payload.get(
+                            "effective_score_threshold", state.get("score_threshold")
+                        ),
+                        "effective_top_k": payload.get("effective_top_k", state.get("top_k")),
+                        "rerank_query_count": rerank_query_count,
+                        "planner_guard_fired": bool(payload.get("planner_guard_fired", False)),
+                        "calculation_check_ran": bool(payload.get("calculation_check_ran", False)),
+                        "clock_hint_count": int(payload.get("clock_hint_count", 0)),
+                        "clock_corrections": int(payload.get("clock_corrections", 0)),
                         "latency_ms": latency_ms,
                         "chunks_used": len(retrieved_ids),
                         "citations_count": len(assistant_msg.citations or []),
                         "prompt_tokens": assistant_msg.prompt_tokens,
                         "completion_tokens": assistant_msg.completion_tokens,
+                        "helper_prompt_tokens": payload.get("helper_prompt_tokens", 0),
+                        "helper_completion_tokens": payload.get("helper_completion_tokens", 0),
                         "estimated_cost_usd": estimated_cost_usd,
                         "node_timings_ms": node_timings,
                     },

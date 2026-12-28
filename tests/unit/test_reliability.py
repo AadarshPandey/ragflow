@@ -32,12 +32,13 @@ from database.repositories import (
 from ingestion.chunker import DocumentChunker, _FallbackWhitespaceTokenizer
 from ingestion.document_parser import DoclingDocumentParser
 from ingestion.exceptions import PermanentIngestionError
-from ingestion.reaper import IngestionReaper
+from ingestion.reaper import REAPER_ADVISORY_LOCK_KEY, IngestionReaper
 from ingestion.worker import IngestionWorker, _ensure_qdrant_with_retry
 from messaging.messages import IngestionRequested
 from messaging.sqs_client import ReceivedSQSMessage, SQSClient
 from rag.vector_store import RAGVectorStore
 from storage.s3_client import S3StorageClient
+from tests.unit.conftest import truncate_all_tables
 
 
 class _TransientFailingS3:
@@ -87,13 +88,7 @@ class _TrackingSQS:
 
 
 async def _truncate_all(db: DatabaseManager) -> None:
-    async with db.engine.begin() as conn:
-        await conn.execute(
-            text(
-                "TRUNCATE chat_messages, chat_sessions, ingestion_job_events, "
-                "ingestion_jobs, documents, knowledge_bases, users CASCADE"
-            )
-        )
+    await truncate_all_tables(db)
 
 
 @pytest.mark.asyncio
@@ -370,6 +365,28 @@ async def test_reaper_recovers_stale_running_stuck_queued_and_deleting_docs() ->
             sqs=sqs,  # type: ignore[arg-type]
             vector_store=store,
         )
+
+        # Advisory-lock contention: when another connection holds the lock, reaper skips safely
+        async with db.engine.connect() as held_conn:
+            locked = bool(
+                (
+                    await held_conn.execute(
+                        text("SELECT pg_try_advisory_lock(:key)"),
+                        {"key": REAPER_ADVISORY_LOCK_KEY},
+                    )
+                ).scalar_one()
+            )
+            assert locked is True
+            try:
+                skipped = await reaper.run_once()
+                assert skipped.lock_acquired is False
+                assert skipped.has_actions is False
+            finally:
+                await held_conn.execute(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    {"key": REAPER_ADVISORY_LOCK_KEY},
+                )
+
         report = await reaper.run_once()
         assert report.lock_acquired is True
         assert report.has_actions is True
@@ -636,3 +653,144 @@ async def test_worker_qdrant_startup_retry_succeeds_and_times_out() -> None:
     with pytest.raises(OSError, match="Temporary failure in name resolution"):
         await _ensure_qdrant_with_retry(always_down, timeout_s=0.05, retry_interval_s=0.01)
     assert always_down.calls >= 2
+
+
+@pytest.mark.asyncio
+async def test_worker_mid_job_cancellation_and_heartbeat_visibility_extender() -> None:
+    """Mid-job cancellation halts before indexing, and heartbeat loop extends SQS visibility."""
+    import asyncio
+
+    settings = Settings(
+        env="test",
+        worker_heartbeat_interval_s=0,
+        worker_visibility_extend_interval_s=0,
+        sqs_visibility_timeout_s=120,
+    )
+    db = DatabaseManager(settings)
+    if not await db.check_connection():
+        await db.dispose()
+        pytest.skip("PostgreSQL container not running")
+
+    try:
+        await _truncate_all(db)
+        async with db.session_factory() as session:
+            user = await UserRepository(session).create(
+                email="midcancel@test.io", password_hash="h", role=UserRole.USER
+            )
+            kb = await KnowledgeBaseRepository(session).create(
+                owner_id=user.id,
+                name="Cancel KB",
+                description=None,
+                embedding_model=settings.embedding_model,
+                chunk_method=ChunkMethod.GENERAL,
+                chunk_max_tokens=448,
+                retrieval_candidates=50,
+                retrieval_top_k=5,
+                score_threshold=0.05,
+            )
+            doc_id = uuid.uuid4()
+            doc = await DocumentRepository(session).create(
+                doc_id=doc_id,
+                knowledge_base_id=kb.id,
+                uploaded_by=user.id,
+                filename="slow.md",
+                mime_type="text/markdown",
+                size_bytes=40,
+                sha256="e" * 64,
+                s3_original_key=f"kb/{kb.id}/doc/{doc_id}/original/slow.md",
+                status=DocumentStatus.QUEUED,
+            )
+            job = await IngestionJobRepository(session).create(
+                document_id=doc.id, attempt=1, trigger=JobTrigger.UPLOAD
+            )
+            await session.commit()
+            job_id = job.id
+
+        # 1. Heartbeat + visibility extender updates DB heartbeat_at and calls SQS visibility extend
+        async with db.session_factory() as session:
+            j = await IngestionJobRepository(session).get_by_id(job_id)
+            assert j is not None
+            j.status = JobStatus.RUNNING
+            j.heartbeat_at = None
+            await session.commit()
+
+        hb_sqs = _TrackingSQS()
+        hb_worker = IngestionWorker(
+            settings=settings,
+            db=db,
+            s3=_TransientFailingS3(),  # type: ignore[arg-type]
+            sqs=hb_sqs,  # type: ignore[arg-type]
+            indexer=object(),
+            parser=DoclingDocumentParser(enable_ocr=False, enable_table_structure=False),
+            chunker=DocumentChunker(tokenizer=_FallbackWhitespaceTokenizer()),
+        )
+        stop_hb = asyncio.Event()
+        hb_task = asyncio.create_task(
+            hb_worker._heartbeat_and_visibility_loop(job_id, "rh-hb", stop_hb)
+        )
+        await asyncio.sleep(0.05)
+        stop_hb.set()
+        await hb_task
+
+        assert ("rh-hb", 120) in hb_sqs.visibility_changes
+        async with db.session_factory() as session:
+            j_hb = await IngestionJobRepository(session).get_by_id(job_id)
+            assert j_hb is not None and j_hb.heartbeat_at is not None
+            j_hb.status = JobStatus.QUEUED
+            await session.commit()
+
+        # 2. Mid-job cancellation: cancel_requested flips during S3 put_json (after parsing)
+        class _CancelDuringProcessedUploadS3:
+            bucket = "test-bucket"
+
+            async def download_to_file(self, _k: str, dest: Path) -> Path:
+                dest.write_bytes(b"# Title\n\nContent to parse before cancel.\n")
+                return dest
+
+            async def put_json(self, key: str, _payload: dict[str, Any]) -> str:
+                async with db.session_factory() as s:
+                    d = await DocumentRepository(s).get_by_id(doc_id)
+                    assert d is not None
+                    d.cancel_requested = True
+                    await s.commit()
+                return key
+
+        class _FailIfIndexed:
+            async def index_document_chunks(self, **_kwargs: Any) -> int:
+                raise AssertionError("Canceled job must never reach indexing")
+
+        cancel_sqs = _TrackingSQS()
+        cancel_worker = IngestionWorker(
+            settings=Settings(env="test"),
+            db=db,
+            s3=_CancelDuringProcessedUploadS3(),  # type: ignore[arg-type]
+            sqs=cancel_sqs,  # type: ignore[arg-type]
+            indexer=_FailIfIndexed(),
+            parser=DoclingDocumentParser(enable_ocr=False, enable_table_structure=False),
+            chunker=DocumentChunker(tokenizer=_FallbackWhitespaceTokenizer()),
+        )
+        msg = IngestionRequested(
+            job_id=job_id,
+            document_id=doc_id,
+            knowledge_base_id=kb.id,
+            attempt=1,
+            s3_bucket="test-bucket",
+            s3_key=doc.s3_original_key,
+            mime_type="text/markdown",
+        )
+        await cancel_worker.process_sqs_message(
+            ReceivedSQSMessage(
+                message_id="m-midcancel",
+                receipt_handle="rh-midcancel",
+                body=msg.model_dump_json(),
+                receive_count=1,
+            )
+        )
+        assert "rh-midcancel" in cancel_sqs.deleted
+        async with db.session_factory() as session:
+            d_end = await DocumentRepository(session).get_by_id(doc_id)
+            j_end = await IngestionJobRepository(session).get_by_id(job_id)
+            assert d_end is not None and d_end.status == DocumentStatus.CANCELED
+            assert j_end is not None and j_end.status == JobStatus.CANCELED
+    finally:
+        await db.dispose()
